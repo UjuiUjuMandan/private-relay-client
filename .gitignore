@@ -13,6 +13,7 @@ config-now/
 config-us/
 config-us-sub/
 config-home/
+/servers.json
 
 # logs
 *.log

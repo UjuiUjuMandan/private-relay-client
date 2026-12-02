@@ -26,10 +26,10 @@ for i in $(seq 1 360); do
     python3 tools/build_mint_bundle.py tokens/mint_events.log tokens/bundle_mint.json >> "$LOG" 2>&1
     if [ -s tokens/bundle_mint.json ]; then
       log "bundle assembled — relayd test with FRESH tokens:"
-      ./relayd test example.com:443 --config config-home/servers.json \
+      ./relayd test example.com:443 --config servers.json \
         --bundle tokens/bundle_mint.json --vendor Fastly --geohash wx4f >> "$LOG" 2>&1
       log "relayd test exit: $?"
-      ./relayd test example.com:443 --config config-home/servers.json \
+      ./relayd test example.com:443 --config servers.json \
         --bundle tokens/bundle_mint.json --vendor CloudFlare --geohash wx4f >> "$LOG" 2>&1
       log "relayd CF test exit: $?"
     else

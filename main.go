@@ -400,7 +400,7 @@ var udpExchanges = newUDPStore()
 
 func init() {
 	p := rootCmd.PersistentFlags()
-	p.StringVar(&flagConfig, "config", "", "path to servers.json (default: ./config-now/servers.json)")
+	p.StringVar(&flagConfig, "config", "", "path to servers.json (default: ./servers.json)")
 	p.StringVar(&flagBundle, "bundle", "", "path to token bundle.json (default: ./tokens/bundle.json)")
 	p.StringVar(&flagVendor, "vendor", "Fastly", "relay vendor (Fastly|CloudFlare|Akamai)")
 	p.StringVar(&flagGeohash, "geohash", "", "4-char geohash sent with CONNECT (quoted automatically)")
@@ -426,7 +426,7 @@ https://doi.org/10.1145/3704413.3764416 (artifacts: mowisec/privacy-proxy).`,
 	SilenceUsage: true,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		if flagConfig == "" {
-			flagConfig = "config-now/servers.json"
+			flagConfig = "servers.json"
 		}
 		if flagBundle == "" {
 			flagBundle = "tokens/bundle.json"

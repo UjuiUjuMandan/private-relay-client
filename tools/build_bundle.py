@@ -4,10 +4,10 @@
 Parses the JSON-lines log produced by tools/hooks/token_xpc.py (xpc_data_create
 captures inside networkserviceproxy), dedupes blobs, cryptographically attributes
 each RSABSSA token to its vendor by verifying sig^e mod n against the vendor's
-token_key from config-home/servers.json, and writes a bundle v1.
+token_key from servers.json, and writes a bundle v1.
 
 Usage: python3 tools/build_bundle.py [hook.log] [--out tokens/bundle.json]
-                                    [--config config-home/servers.json]
+                                    [--config servers.json]
 """
 import argparse, base64, hashlib, json, sys
 from cryptography.hazmat.primitives import serialization
@@ -56,7 +56,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('log', nargs='?', default='/tmp/xpchook2.log')
     ap.add_argument('--out', default='tokens/bundle.json')
-    ap.add_argument('--config', default='config-home/servers.json')
+    ap.add_argument('--config', default='servers.json')
     args = ap.parse_args()
 
     uniq = {}
