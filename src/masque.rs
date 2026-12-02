@@ -287,6 +287,7 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
         0,
         &(0x100000u32 - 65535).to_be_bytes(),
     ));
+    let mut head = out.clone();
     // HEADERS on stream 1
     let mut fields = vec![
         h(":method", "CONNECT"),
@@ -327,9 +328,19 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
         hex::encode(&hdr_block)
     );
     out.extend_from_slice(&frame_bytes(TYPE_HEADERS, 0x4, 1, &hdr_block)); // END_HEADERS
-    tls.write_all(&out).await?;
+                                                                           // send the connection preface/settings and the HEADERS as separate TLS
+                                                                           // records (the Go client writes them as separate Write calls; Akamai's
+                                                                           // edge mis-parses a single coalesced record)
+    tls.write_all(&head).await?;
     tls.flush().await?;
-    log::debug!("h2 preface+headers sent ({} bytes)", out.len());
+    tls.write_all(&frame_bytes(TYPE_HEADERS, 0x4, 1, &hdr_block))
+        .await?;
+    tls.flush().await?;
+    log::debug!(
+        "h2 preface+headers sent ({} + {} bytes)",
+        head.len(),
+        hdr_block.len()
+    );
 
     // read the response HEADERS
     let status;

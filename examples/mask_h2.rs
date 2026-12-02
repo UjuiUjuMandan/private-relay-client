@@ -108,7 +108,12 @@ async fn main() -> Result<()> {
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     // rpk_config: offers the RFC 7250 rpk extension, TOFU-verifies the server
-    let cfg = relayd::tls::rpk_config(None, provider)?;
+    let plain = std::env::args().any(|a| a == "--plain");
+    let cfg = if plain {
+        relayd::tls::relay_config(None, provider)?
+    } else {
+        relayd::tls::rpk_config(None, provider)?
+    };
     let connector = TlsConnector::from(Arc::new(cfg));
     let tcp = tokio::net::TcpStream::connect(&ingress).await?;
     tcp.set_nodelay(true).ok();
@@ -124,6 +129,38 @@ async fn main() -> Result<()> {
         .map(|p| String::from_utf8_lossy(p).to_string());
     println!("tls ok alpn={alpn:?}");
 
+    if std::env::args().any(|a| a == "--goflight") {
+        let flight = std::fs::read("/tmp/go_ak.h2dump")?;
+        tls.write_all(&flight).await?;
+        tls.flush().await?;
+        println!("go flight replayed ({} bytes)", flight.len());
+        let mut buf = vec![0u8; 16384];
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), tls.read(&mut buf)).await
+            {
+                Ok(Ok(0)) => {
+                    println!("eof");
+                    break;
+                }
+                Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+                Ok(Err(e)) => {
+                    println!("read err {e}");
+                    break;
+                }
+                Err(_) => {
+                    println!("timeout");
+                    break;
+                }
+            }
+        }
+        println!(
+            "got {} bytes: {}",
+            got.len(),
+            hex::encode(&got[..got.len().min(80)])
+        );
+        return Ok(());
+    }
     let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
     let mut settings = Vec::new();
     for (id, v) in [(0x8u16, 1u32), (0x3, 100), (0x4, 0x100000), (0x5, 0x4000)] {
@@ -139,16 +176,38 @@ async fn main() -> Result<()> {
     ));
 
     let uuid = uuid_v4();
-    let chain_block = hpack_encode(&[
-        (":method", "CONNECT".into()),
-        (":authority", next_relay.clone()),
-        ("priority", "i".into()),
-        (
-            "proxy-authorization",
-            format!("{} token={}", apple_scheme, apple.b64),
-        ),
-        ("listener-association", uuid),
-    ])?;
+    let single = std::env::args().any(|a| a == "--single");
+    let chain_block = std::env::var("H2BLOCK")
+        .ok()
+        .and_then(|f| std::fs::read(&f).ok())
+        .unwrap_or_else(|| {
+            if single {
+                // direct single-hop dial: :authority = origin, exit vendor token
+                hpack_encode(&[
+                    (":method", "CONNECT".into()),
+                    (":authority", origin.clone()),
+                    ("priority", "i".into()),
+                    (
+                        "proxy-authorization",
+                        format!("{} token={}", exit_scheme, exit_tok.b64),
+                    ),
+                    ("sec-ch-geohash", "\"wx4f\"".into()),
+                ])
+                .unwrap_or_default()
+            } else {
+                hpack_encode(&[
+                    (":method", "CONNECT".into()),
+                    (":authority", next_relay.clone()),
+                    ("priority", "i".into()),
+                    (
+                        "proxy-authorization",
+                        format!("{} token={}", apple_scheme, apple.b64),
+                    ),
+                    ("listener-association", uuid),
+                ])
+                .unwrap_or_default()
+            }
+        });
     out.extend_from_slice(&frame_bytes(0x1, 0x4, 1, &chain_block));
     tls.write_all(&out).await?;
     tls.flush().await?;
@@ -197,6 +256,43 @@ async fn main() -> Result<()> {
     println!("chaining status: {chain_status}");
     if !chain_status.starts_with('2') {
         bail!("chaining rejected");
+    }
+    if single {
+        // single-hop: stream 1 IS the origin tunnel
+        let get = format!(
+            "GET / HTTP/1.1\r\nHost: {}\r\nUser-Agent: relayd-exit-test/0.1\r\nConnection: close\r\n\r\n",
+            origin.rsplit_once(':').map(|x| x.0).unwrap_or(&origin)
+        );
+        tls.write_all(&frame_bytes(0x0, 0x0, 1, get.as_bytes()))
+            .await?;
+        tls.flush().await?;
+        println!("GET sent on stream 1");
+        let mut buf = vec![0u8; 16384];
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), tls.read(&mut buf)).await
+            {
+                Ok(Ok(0)) => {
+                    println!("eof");
+                    break;
+                }
+                Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+                Ok(Err(e)) => {
+                    println!("read err {e}");
+                    break;
+                }
+                Err(_) => {
+                    println!("timeout");
+                    break;
+                }
+            }
+        }
+        println!(
+            "got {} bytes: {}",
+            got.len(),
+            String::from_utf8_lossy(&got[..got.len().min(400)])
+        );
+        return Ok(());
     }
 
     let origin_block = hpack_encode(&[

@@ -101,9 +101,34 @@ async fn main() -> Result<()> {
     let mut builder = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls())?;
     builder.set_alpn_protos(b"\x02h2")?;
     builder.set_verify(boring::ssl::SslVerifyMode::NONE); // RPK/cert TOFU
+                                                          // offer server_certificate_types = [RawPublicKey] (RFC 7250)
+    builder
+        .set_server_certificate_types(&[boring::ssl::CertificateType::RAW_PUBLIC_KEY])
+        .ok();
+    // RPK handshakes require a custom verify callback (set_verify(NONE) is not
+    // enough — BoringSSL still runs the RPK verify path and fails without one)
+    builder.set_custom_verify_callback(
+        boring::ssl::SslVerifyMode::PEER,
+        |_ssl| Ok(()), // TOFU: accept the edge's raw public key
+    );
     let cx = builder.build().configure()?;
-    let tcp = tokio::net::TcpStream::connect(EDGE_IP).await?;
-    tcp.set_nodelay(true).ok();
+
+    // optional SOCKS5 upstream (e.g. the working Go relayd) to reach the edge
+    let socks = std::env::args()
+        .find(|a| a.starts_with("--socks="))
+        .map(|a| a[8..].to_string());
+    let tcp = match socks {
+        Some(proxy) => {
+            let t = tokio::net::TcpStream::connect(&proxy).await?;
+            t.set_nodelay(true).ok();
+            socks5_connect(t, &format!("{}:443", "apple-relay.apple.com")).await?
+        }
+        None => {
+            let t = tokio::net::TcpStream::connect(EDGE_IP).await?;
+            t.set_nodelay(true).ok();
+            t
+        }
+    };
     let mut tls = tokio_boring::connect(cx, SNI, tcp)
         .await
         .context("tls to apple ingress")?;
@@ -287,4 +312,47 @@ fn uuid_v4() -> String {
         &h[16..20],
         &h[20..32]
     )
+}
+
+/// Minimal SOCKS5 CONNECT (no auth) through `proxy` to `target host:port`.
+async fn socks5_connect(
+    mut s: tokio::net::TcpStream,
+    target: &str,
+) -> Result<tokio::net::TcpStream> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    s.write_all(&[0x05, 0x01, 0x00]).await?;
+    let mut r = [0u8; 2];
+    s.read_exact(&mut r).await?;
+    if r != [0x05, 0x00] {
+        anyhow::bail!("socks5: bad method reply");
+    }
+    // ATYP domain
+    let (host, port) = target
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow::anyhow!("bad target"))?;
+    let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+    req.extend_from_slice(host.as_bytes());
+    req.extend_from_slice(&port.parse::<u16>()?.to_be_bytes());
+    s.write_all(&req).await?;
+    let mut hdr = [0u8; 4];
+    s.read_exact(&mut hdr).await?;
+    if hdr[1] != 0x00 {
+        anyhow::bail!("socks5: connect status {}", hdr[1]);
+    }
+    let skip = match hdr[3] {
+        0x01 => 4 + 2,
+        0x03 => 1 + 2, // len byte read next
+        0x04 => 16 + 2,
+        _ => anyhow::bail!("socks5: bad atyp"),
+    };
+    if hdr[3] == 0x03 {
+        let mut l = [0u8; 1];
+        s.read_exact(&mut l).await?;
+        let mut rest = vec![0u8; l[0] as usize + 2];
+        s.read_exact(&mut rest).await?;
+    } else {
+        let mut rest = vec![0u8; skip];
+        s.read_exact(&mut rest).await?;
+    }
+    Ok(s)
 }
