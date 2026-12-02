@@ -46,3 +46,9 @@ name = "native_tls_h2"
 
 [[example]]
 name = "boring_h2"
+
+[[example]]
+name = "apple_h2"
+
+[[example]]
+name = "mask_h2"

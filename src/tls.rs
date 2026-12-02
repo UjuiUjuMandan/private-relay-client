@@ -26,6 +26,81 @@ impl PinVerifier {
         Arc::new(Self { pin, provider })
     }
 
+    /// A bare RPK is `SEQUENCE { AlgorithmIdentifier, BIT STRING }` (two
+    /// top-level TLVs); an X.509 leaf has three (tbs, sigAlg, sigValue).
+    fn is_rpk(&self, der: &[u8]) -> bool {
+        if der.first() != Some(&0x30) {
+            return false;
+        }
+        let (i, len) = match der_len(der, 1) {
+            Some(v) => v,
+            None => return false,
+        };
+        let inner = &der[i..i + len];
+        let mut j = 0usize;
+        let mut count = 0usize;
+        while j < inner.len() {
+            match der_len(inner, j) {
+                Some((ni, nl)) => {
+                    count += 1;
+                    j = ni + nl;
+                }
+                None => break,
+            }
+        }
+        count == 2
+    }
+
+    fn verify_rpk_signature(
+        &self,
+        message: &[u8],
+        spki: &[u8],
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        use boring::hash::MessageDigest;
+        use boring::pkey::PKey;
+        let pkey = PKey::public_key_from_der(spki).map_err(|e| TlsError::General(e.to_string()))?;
+        let sig: &[u8] = dss.signature();
+        let one_shot = match dss.scheme {
+            SignatureScheme::ED25519 => Some(()),
+            _ => None,
+        };
+        if one_shot.is_some() {
+            let ok = boring::sign::Verifier::new_without_digest(&pkey)
+                .and_then(|mut v| v.verify_oneshot(sig, message))
+                .map_err(|e| TlsError::General(e.to_string()))?;
+            return if ok {
+                Ok(HandshakeSignatureValid::assertion())
+            } else {
+                Err(TlsError::General("rpk ed25519 verify failed".into()))
+            };
+        }
+        let md = match dss.scheme {
+            SignatureScheme::ECDSA_NISTP256_SHA256
+            | SignatureScheme::RSA_PSS_SHA256
+            | SignatureScheme::RSA_PKCS1_SHA256 => MessageDigest::sha256(),
+            SignatureScheme::ECDSA_NISTP384_SHA384 | SignatureScheme::RSA_PSS_SHA384 => {
+                MessageDigest::sha384()
+            }
+            SignatureScheme::ECDSA_NISTP521_SHA512 | SignatureScheme::RSA_PSS_SHA512 => {
+                MessageDigest::sha512()
+            }
+            _ => return Err(TlsError::General("unsupported rpk sig scheme".into())),
+        };
+        let mut v =
+            boring::sign::Verifier::new(md, &pkey).map_err(|e| TlsError::General(e.to_string()))?;
+        v.update(message)
+            .map_err(|e| TlsError::General(e.to_string()))?;
+        let ok = v
+            .verify(sig)
+            .map_err(|e| TlsError::General(e.to_string()))?;
+        if ok {
+            Ok(HandshakeSignatureValid::assertion())
+        } else {
+            Err(TlsError::General("rpk signature verify failed".into()))
+        }
+    }
+
     fn check(&self, der: &CertificateDer<'_>) -> Result<(), TlsError> {
         let spki = spki_of(der);
         if let Some(want) = &self.pin {
@@ -44,14 +119,25 @@ impl PinVerifier {
 }
 
 impl ServerCertVerifier for PinVerifier {
+    // we accept the server's RFC 7250 raw public key (Apple ingress serves RPK)
+    fn requires_raw_public_keys(&self) -> bool {
+        true
+    }
+
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
+        intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
+        log::debug!(
+            "verify_server_cert: end_entity {}B, intermediates {}, head {:x}",
+            end_entity.as_ref().len(),
+            intermediates.len(),
+            end_entity.as_ref().first().copied().unwrap_or(0)
+        );
         self.check(end_entity)?;
         Ok(ServerCertVerified::assertion())
     }
@@ -76,6 +162,13 @@ impl ServerCertVerifier for PinVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
+        // RFC 7250: with server_certificate_type=RawPublicKey the "cert" is a
+        // bare SubjectPublicKeyInfo, not an X.509 leaf — rustls's provider
+        // helper would parse it as X.509 (BadEncoding). Verify the transcript
+        // signature against the raw key ourselves.
+        if self.is_rpk(cert.as_ref()) {
+            return self.verify_rpk_signature(message, cert.as_ref(), dss);
+        }
         verify_tls13_signature(
             message,
             cert,
@@ -224,11 +317,15 @@ impl ResolvesClientCert for OfferRpk {
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         None // no client authentication
     }
+    // false: we must NOT advertise client_certificate_types=RPK without
+    // actually having an RPK identity — the ingress rejects that mix
+    // (IncorrectCertificateTypeExtension). We only accept the server's RPK,
+    // driven by PinVerifier::requires_raw_public_keys().
     fn only_raw_public_keys(&self) -> bool {
-        true
+        false
     }
     fn has_certs(&self) -> bool {
-        true
+        false
     }
 }
 
@@ -242,4 +339,29 @@ pub fn rpk_config(pin: Option<Vec<u8>>, provider: Arc<CryptoProvider>) -> Result
     let mut cfg = cfg;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"h3".to_vec()];
     Ok(cfg)
+}
+
+/// Read a DER TLV at `pos`: returns (body_pos, body_len).
+fn der_len(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+    if pos + 2 > buf.len() {
+        return None;
+    }
+    let mut i = pos + 1;
+    let mut len = buf[i] as usize;
+    i += 1;
+    if len & 0x80 != 0 {
+        let n = len & 0x7f;
+        if n == 0 || n > 4 || i + n > buf.len() {
+            return None;
+        }
+        len = 0;
+        for k in 0..n {
+            len = (len << 8) | buf[i + k] as usize;
+        }
+        i += n;
+    }
+    if i + len > buf.len() {
+        return None;
+    }
+    Some((i, len))
 }
