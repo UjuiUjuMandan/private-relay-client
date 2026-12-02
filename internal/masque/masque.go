@@ -24,16 +24,20 @@ const (
 
 // Options for dialing a relay.
 type Options struct {
-	Host        string // "host:port" of the relay edge
-	ServerName  string // TLS SNI; default: host part of Host
-	Scheme      string // PrivateToken (default) or PrivacyToken
-	TokenB64    string // b64url token, no padding
+	Host       string // "host:port" of the relay edge
+	ServerName string // TLS SNI; default: host part of Host
+	Scheme     string // PrivateToken (default) or PrivacyToken
+	TokenB64   string // b64url token, no padding
+	// Two-hop (Apple ingress): second header validated by the vendor egress.
+	Scheme2     string // e.g. PrivacyToken; "" = no second header
+	Token2B64   string // b64url exit-vendor token
 	Geohash     string // optional 4-char geohash; sent quoted
 	ListenerID  string // optional listener-association UUID (chain links)
 	ExtraHeader [][2]string
 	DialTimeout time.Duration // default 10s
 	TLSConfig   *tls.Config   // base config; SNI/ALPN set by Dial
 	H3          bool          // dial over QUIC/h3 (falls back to h2 on failure)
+	H3Only      bool          // no h2 fallback (Apple ingress: mask-h2 is dead)
 }
 
 // ErrTunnelRejected means the relay answered CONNECT with a non-200.
@@ -145,6 +149,9 @@ func Dial(ctx context.Context, o Options, origin string) (net.Conn, error) {
 		if err == nil {
 			return c, nil
 		}
+		if o.H3Only {
+			return nil, err
+		}
 		// fall back to the h2 path below (usque does the same on retryable
 		// h3 failures); the error is visible via the caller's verbose dial log
 	}
@@ -206,6 +213,9 @@ func Dial(ctx context.Context, o Options, origin string) (net.Conn, error) {
 		{Name: ":authority", Value: origin},
 		{Name: "priority", Value: "i"},
 		{Name: "proxy-authorization", Value: authTok},
+	}
+	if o.Scheme2 != "" && o.Token2B64 != "" {
+		fields = append(fields, hpack.HeaderField{Name: "proxy-authorization", Value: o.Scheme2 + " token=" + o.Token2B64})
 	}
 	if o.Geohash != "" {
 		fields = append(fields, hpack.HeaderField{Name: "sec-ch-geohash", Value: `"` + o.Geohash + `"`})

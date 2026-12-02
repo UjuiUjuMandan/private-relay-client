@@ -37,6 +37,8 @@ var (
 	flagBundle  string
 	flagRefresh time.Duration
 	flagH3      bool
+	flagEntry   string // apple | fastly | cloudflare | akamai; "" = use --vendor
+	flagExit    string // egress vendor, only with --entry apple
 	flagVendor  string
 	flagListen  string
 	flagGeohash string
@@ -52,6 +54,11 @@ type relayPair struct {
 	geohash string
 	pin     string // b64 raw SPKI (RFC 7250) to pin, "" = no pin
 	h3      bool   // dial over QUIC/h3 (h2 fallback inside Dial)
+
+	// two-hop (--entry apple): ingress + egress token headers on one CONNECT
+	twoHop  bool
+	scheme2 string
+	token2  string
 }
 
 // tlsConfigForPin returns a TLS config that accepts RFC 7250 raw public keys
@@ -239,16 +246,30 @@ func loadPairs() error {
 	if err != nil {
 		return fmt.Errorf("bundle: %w", err)
 	}
-	servers := cfg.ByVendor(flagVendor)
-	if len(servers) == 0 {
-		return fmt.Errorf("vendor %q not in config (available: %s)", flagVendor, vendorListFromConfig(cfg))
+	entry := flagEntry
+	if entry == "" {
+		entry = flagVendor
 	}
-	blob, scheme, err := tokenChoice(bun, flagVendor, flagScheme)
+	if entry == "Apple" {
+		entry = "apple"
+	}
+
+	if entry == "apple" {
+		return loadTwoHopPairs(cfg, bun, entry)
+	}
+	if flagExit != "" && !strings.EqualFold(flagExit, entry) {
+		return fmt.Errorf("--exit %q only selectable with --entry apple (CDN entries are single-hop: exit == entry)", flagExit)
+	}
+	servers := cfg.ByVendor(entry)
+	if len(servers) == 0 {
+		return fmt.Errorf("vendor %q not in config (available: %s)", entry, vendorListFromConfig(cfg))
+	}
+	blob, scheme, err := tokenChoice(bun, entry, flagScheme)
 	if err != nil {
 		return err
 	}
 	if blob.B64 == "" {
-		return fmt.Errorf("no usable token for %q", flagVendor)
+		return fmt.Errorf("no usable token for %q", entry)
 	}
 	var ps []relayPair
 	for _, srv := range servers {
@@ -264,7 +285,60 @@ func loadPairs() error {
 	}
 	defaultPool.set(ps)
 	log.Printf("pool: %d edge(s) for vendor %s; token keyID %.8x exp %s (scheme %s)",
-		len(ps), flagVendor, blob.KeyID[:8], fmtTime(blob.Expires), scheme)
+		len(ps), entry, blob.KeyID[:8], fmtTime(blob.Expires), scheme)
+	return nil
+}
+
+// loadTwoHopPairs builds the Apple-ingress pool: h3 CONNECT to mask.icloud.com
+// carrying BOTH proxy-authorization headers (Apple PAT = ingress, exit vendor's
+// RSABSSA/PAT = egress); the ingress validates both and forwards to the
+// client-chosen egress edge.
+func loadTwoHopPairs(cfg *config.Config, bun *tokens.Bundle, entry string) error {
+	exit := strings.ToLower(flagExit)
+	if exit == "" {
+		return fmt.Errorf("--entry apple is two-hop and requires --exit fastly|cloudflare|akamai")
+	}
+	switch exit {
+	case "fastly", "cloudflare", "akamai":
+	default:
+		return fmt.Errorf("--exit %q not one of fastly|cloudflare|akamai", flagExit)
+	}
+	// bundle/config vendor names are title-cased
+	title := map[string]string{"fastly": "Fastly", "cloudflare": "CloudFlare", "akamai": "Akamai"}[exit]
+	servers := cfg.ByVendor("Apple")
+	if len(servers) == 0 {
+		return fmt.Errorf("no Apple ingress entries in config")
+	}
+	apple, appleScheme, err := tokenChoice(bun, "Apple", flagScheme)
+	if err != nil {
+		return err
+	}
+	exitBlob, exitScheme, err := tokenChoice(bun, title, flagScheme)
+	if err != nil {
+		return fmt.Errorf("exit vendor tokens: %w", err)
+	}
+	var ps []relayPair
+	for _, srv := range servers {
+		host := strings.TrimPrefix(srv.URL, "https://")
+		if !strings.Contains(host, ":") {
+			host += ":443"
+		}
+		pin := ""
+		if srv.PinTLS != nil && srv.PinTLS.SPKIB64 != "" {
+			pin = srv.PinTLS.SPKIB64
+		}
+		ps = append(ps, relayPair{
+			host: host, scheme: appleScheme, token: apple.B64, geohash: flagGeohash, pin: pin,
+			// Apple ingress is h3/RPK-only (mask-h2 h2 fallback is dead in this
+			// build); no point falling back to a TCP handshake that also gets
+			// rejected for missing RFC 7250.
+			h3: true, twoHop: true, scheme2: exitScheme, token2: exitBlob.B64,
+		})
+	}
+	defaultPool.set(ps)
+	log.Printf("pool: %d Apple ingress edge(s), exit=%s; PAT keyID %.8x exp %s (%s), exit token keyID %.8x exp %s (%s)",
+		len(ps), exit, apple.KeyID[:8], fmtTime(apple.Expires), appleScheme,
+		exitBlob.KeyID[:8], fmtTime(exitBlob.Expires), exitScheme)
 	return nil
 }
 
@@ -280,8 +354,11 @@ func dialOrigin(ctx context.Context, origin string) (net.Conn, error) {
 			Host:      p.host,
 			Scheme:    p.scheme,
 			TokenB64:  p.token,
+			Scheme2:   p.scheme2,
+			Token2B64: p.token2,
 			Geohash:   p.geohash,
 			H3:        p.h3,
+			H3Only:    p.twoHop,
 			TLSConfig: tlsConfigForPin(p.pin),
 		}
 		st, err := masque.Dial(ctx, o, origin)
@@ -532,6 +609,8 @@ func min(a, b int) int {
 
 func main() {
 	rootCmd.PersistentFlags().BoolVar(&flagH3, "h3", false, "dial the relay over QUIC/h3 (h2 fallback on failure)")
+	rootCmd.PersistentFlags().StringVar(&flagEntry, "entry", "", "relay entry: apple (two-hop ingress) or fastly|cloudflare|akamai (single-hop); default = --vendor")
+	rootCmd.PersistentFlags().StringVar(&flagExit, "exit", "", "egress vendor for --entry apple: fastly|cloudflare|akamai; ignored for CDN entries (exit == entry)")
 	rootCmd.AddCommand(socksCmd, tokensCmd, testCmd)
 	if err := rootCmd.Execute(); err != nil {
 		log.Fatal(err)

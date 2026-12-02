@@ -186,7 +186,10 @@ func dialH3(ctx context.Context, o Options, origin string) (net.Conn, error) {
 		Host:   origin,
 		Header: http.Header{},
 	}
-	req.Header.Set("proxy-authorization", scheme+" token="+o.TokenB64)
+	req.Header.Add("proxy-authorization", scheme+" token="+o.TokenB64)
+	if o.Scheme2 != "" && o.Token2B64 != "" {
+		req.Header.Add("proxy-authorization", o.Scheme2+" token="+o.Token2B64)
+	}
 	req.Header.Set("priority", "i")
 	if o.Geohash != "" {
 		req.Header.Set("sec-ch-geohash", `"`+o.Geohash+`"`)
