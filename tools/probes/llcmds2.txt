@@ -1,0 +1,20 @@
+command script import /tmp/bphook2.py
+breakpoint set -r nghttp2_submit_request
+breakpoint command add -s python -F bphook2.dumpNVA
+breakpoint set -r nghttp2_submit_headers
+breakpoint command add -s python -F bphook2.dumpNVA4
+breakpoint set -r nghttp2_hd_deflate
+breakpoint command add -s python -F bphook2.dumpNVA4
+breakpoint set -r nghttp2_nv_array_copy
+breakpoint command add -s python -F bphook2.dumpNVA2
+breakpoint set -r nw_http2_stream_make_and_submit_headers
+breakpoint command add -s python -F bphook2.dumpBT
+breakpoint set -r nw_http2_submit_message
+breakpoint command add -s python -F bphook2.dumpBT
+breakpoint set -r nw_masque_send_connect
+breakpoint command add -s python -F bphook2.dumpBT
+breakpoint set -r nw_http3_stream_send_fields
+breakpoint command add -s python -F bphook2.dumpSF
+breakpoint set -n lsqpack_enc_enc_str
+breakpoint command add -s python -F bphook2.dumpENC
+continue

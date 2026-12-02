@@ -1,0 +1,347 @@
+[
+  {
+    "kind": 2,
+    "url": "https://q1.us-pst.gh-g.v1.akaquill.net:443",
+    "vendor": "Akamai",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEz3Hro00rHb+ZV4CK0U+tyHJLRjrysDt0lnHG5tOjFCIjDWacnDwTr3fhN6QoMzC7VMaWa1rp5A+QkTGu9rRSoQ=="
+    },
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0JEABJNgkfu7ye9WFZN42HFKZQ8y6tNgu3xrHjPjk0tNueca9GRGimXQX9DZ7yFn/rsy8Yb16oIkJMQMBw4UovAnqex4ykxFuJArfOgywNM4JsoyZcSqXS+YGyDA0yejOjhWOGEvWtUFTwHf2PnXCH0KbupfNkI2KBmTm34jKDU7ZnQciSsfUlHXmfpfwoUCX5KD+H6KRToS4WSHXgPe9QV6Lm7UcAM3OoQg5K2273rko5dTpGkI0Kkbh/t9OyIzFFJMJNNrOHhYrFOyP+toz2zuM/fgTesdQkR+/9eL1yjKt9ZmUs83SXu737sHl5ghVWq/un7ahDZLH+/usf926QIDAQAB",
+      "n_prefix_hex": "d0910004936091fb"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 2,
+    "url": "https://q1.us-pst.gh-g.v1.quill-staging.akadns.net:443",
+    "vendor": "Akamai_Staging",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEz3Hro00rHb+ZV4CK0U+tyHJLRjrysDt0lnHG5tOjFCIjDWacnDwTr3fhN6QoMzC7VMaWa1rp5A+QkTGu9rRSoQ=="
+    },
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0JEABJNgkfu7ye9WFZN42HFKZQ8y6tNgu3xrHjPjk0tNueca9GRGimXQX9DZ7yFn/rsy8Yb16oIkJMQMBw4UovAnqex4ykxFuJArfOgywNM4JsoyZcSqXS+YGyDA0yejOjhWOGEvWtUFTwHf2PnXCH0KbupfNkI2KBmTm34jKDU7ZnQciSsfUlHXmfpfwoUCX5KD+H6KRToS4WSHXgPe9QV6Lm7UcAM3OoQg5K2273rko5dTpGkI0Kkbh/t9OyIzFFJMJNNrOHhYrFOyP+toz2zuM/fgTesdQkR+/9eL1yjKt9ZmUs83SXu737sHl5ghVWq/un7ahDZLH+/usf926QIDAQAB",
+      "n_prefix_hex": "d0910004936091fb"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 1,
+    "url": "https://apple-relay.akamaized.net:443",
+    "vendor": "Akamai_OHTTP",
+    "pin_tls": null,
+    "token_key": null,
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 1,
+    "url": "https://mask.icloud.com:443",
+    "vendor": "Apple",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAErx2WvAluiR3LJbI19+bkvZhfpiyD7TE2N+gmwpaH4XmdL0qLDPAJwDMYIie1FEOXBjZoqZKzA/E3OiiaEc2tiw=="
+    },
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw8KWojHvKQtdI28msz3Wo/pDeMGX+giQSaNCjU3kDcFyK38Tw1W6HoSN9nU9v5h1tIDsn6Yujogpr/PkJiXkfxu20Zn92n69JuNSfT13/Q0aJfZSGPdtJKxG6WSILILvuooR6YSa72h1xg+L6rU6lPIFnzX/iY/UuL+FsHCDpkofSIJKqVAYKcy2SUD/E1rqmkhjJcyTEkmr/qxJdl5J94tCPh1xPzFfjSKP1V4Jnr3smr+DEVVzS2PeuAZB2JWGypzIUnpcmO7XngPcGag663pDgO4pvpgxHzjFyqDtqLbXfBQT40lxP8s62UJSljXTc5vpLjMwlrrO8NzBfYOsowIDAQAB",
+      "n_prefix_hex": "c3c296a231ef290b"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 1,
+    "url": "https://mask.icloud.com:443",
+    "vendor": "Apple_DOH",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAErx2WvAluiR3LJbI19+bkvZhfpiyD7TE2N+gmwpaH4XmdL0qLDPAJwDMYIie1FEOXBjZoqZKzA/E3OiiaEc2tiw=="
+    },
+    "token_key": null,
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 3,
+    "url": "https://mask-ic1.icloud.com:443",
+    "vendor": "Apple_QA_OHTTP",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAErx2WvAluiR3LJbI19+bkvZhfpiyD7TE2N+gmwpaH4XmdL0qLDPAJwDMYIie1FEOXBjZoqZKzA/E3OiiaEc2tiw=="
+    },
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw8KWojHvKQtdI28msz3Wo/pDeMGX+giQSaNCjU3kDcFyK38Tw1W6HoSN9nU9v5h1tIDsn6Yujogpr/PkJiXkfxu20Zn92n69JuNSfT13/Q0aJfZSGPdtJKxG6WSILILvuooR6YSa72h1xg+L6rU6lPIFnzX/iY/UuL+FsHCDpkofSIJKqVAYKcy2SUD/E1rqmkhjJcyTEkmr/qxJdl5J94tCPh1xPzFfjSKP1V4Jnr3smr+DEVVzS2PeuAZB2JWGypzIUnpcmO7XngPcGag663pDgO4pvpgxHzjFyqDtqLbXfBQT40lxP8s62UJSljXTc5vpLjMwlrrO8NzBfYOsowIDAQAB",
+      "n_prefix_hex": "c3c296a231ef290b"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 3,
+    "url": "https://apple-relay.apple.com:443",
+    "vendor": "Apple_Relay",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAErx2WvAluiR3LJbI19+bkvZhfpiyD7TE2N+gmwpaH4XmdL0qLDPAJwDMYIie1FEOXBjZoqZKzA/E3OiiaEc2tiw=="
+    },
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw8KWojHvKQtdI28msz3Wo/pDeMGX+giQSaNCjU3kDcFyK38Tw1W6HoSN9nU9v5h1tIDsn6Yujogpr/PkJiXkfxu20Zn92n69JuNSfT13/Q0aJfZSGPdtJKxG6WSILILvuooR6YSa72h1xg+L6rU6lPIFnzX/iY/UuL+FsHCDpkofSIJKqVAYKcy2SUD/E1rqmkhjJcyTEkmr/qxJdl5J94tCPh1xPzFfjSKP1V4Jnr3smr+DEVVzS2PeuAZB2JWGypzIUnpcmO7XngPcGag663pDgO4pvpgxHzjFyqDtqLbXfBQT40lxP8s62UJSljXTc5vpLjMwlrrO8NzBfYOsowIDAQAB",
+      "n_prefix_hex": "c3c296a231ef290b"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 3,
+    "url": "https://apple-native-relay.apple.com:443",
+    "vendor": "Apple_Native_Relay",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAErx2WvAluiR3LJbI19+bkvZhfpiyD7TE2N+gmwpaH4XmdL0qLDPAJwDMYIie1FEOXBjZoqZKzA/E3OiiaEc2tiw=="
+    },
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw8KWojHvKQtdI28msz3Wo/pDeMGX+giQSaNCjU3kDcFyK38Tw1W6HoSN9nU9v5h1tIDsn6Yujogpr/PkJiXkfxu20Zn92n69JuNSfT13/Q0aJfZSGPdtJKxG6WSILILvuooR6YSa72h1xg+L6rU6lPIFnzX/iY/UuL+FsHCDpkofSIJKqVAYKcy2SUD/E1rqmkhjJcyTEkmr/qxJdl5J94tCPh1xPzFfjSKP1V4Jnr3smr+DEVVzS2PeuAZB2JWGypzIUnpcmO7XngPcGag663pDgO4pvpgxHzjFyqDtqLbXfBQT40lxP8s62UJSljXTc5vpLjMwlrrO8NzBfYOsowIDAQAB",
+      "n_prefix_hex": "c3c296a231ef290b"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 2,
+    "url": "https://cp4.cloudflare.com:443",
+    "vendor": "CloudFlare",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEp2qj5dF70XrvK/MEETesFIIY2BEDliQs433W1i1MZTV78bpsdaI24IaakIee8QewtvNJqInNlfl+8Dfa7beBHA=="
+    },
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApVVJUAH7Q3x2+G7JOolVThqos2qgR3iLjICltdJdIDqcbObmJBAT5L3wdw3MKCVNHmCKQ4QR7LbnI6vm5IrAu6wTK7arrspoOxrrXqwXmGr7REPEnmlLfSW1l5UPJUOWsCkFfEjhyrSDsLYk6ewqUbvBf7QYAGkpxQ1+1SmNNQzHwJm01Y4N5477pZmsp6l8Na9BK1ZgDIC10ZyxcRnDulx6oIc2Hlpu1JPg6WSc4kYbcGSyC8dUS8ZdimTQ1sG55qMpx8PXeH7gG0O8QbLhymo5Tnhk/EXrV7UOVbSEWiGiimXvUCOYmX1RA/oivq1eoHOFpnx00KOKw36KJ18pWwIDAQAB",
+      "n_prefix_hex": "a555495001fb437c"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": "https://mask-api.icloud.com/v1/fetchPreferredPath/CloudFlare?etag=9c5f17a06986274f77db7ba18ba17f42"
+  },
+  {
+    "kind": 2,
+    "url": "https://cp2.cloudflare.com:443",
+    "vendor": "CloudFlare_cp2",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEp2qj5dF70XrvK/MEETesFIIY2BEDliQs433W1i1MZTV78bpsdaI24IaakIee8QewtvNJqInNlfl+8Dfa7beBHA=="
+    },
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApVVJUAH7Q3x2+G7JOolVThqos2qgR3iLjICltdJdIDqcbObmJBAT5L3wdw3MKCVNHmCKQ4QR7LbnI6vm5IrAu6wTK7arrspoOxrrXqwXmGr7REPEnmlLfSW1l5UPJUOWsCkFfEjhyrSDsLYk6ewqUbvBf7QYAGkpxQ1+1SmNNQzHwJm01Y4N5477pZmsp6l8Na9BK1ZgDIC10ZyxcRnDulx6oIc2Hlpu1JPg6WSc4kYbcGSyC8dUS8ZdimTQ1sG55qMpx8PXeH7gG0O8QbLhymo5Tnhk/EXrV7UOVbSEWiGiimXvUCOYmX1RA/oivq1eoHOFpnx00KOKw36KJ18pWwIDAQAB",
+      "n_prefix_hex": "a555495001fb437c"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 2,
+    "url": "https://cp10.cloudflare.com:443",
+    "vendor": "CloudFlare_cp10",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEp2qj5dF70XrvK/MEETesFIIY2BEDliQs433W1i1MZTV78bpsdaI24IaakIee8QewtvNJqInNlfl+8Dfa7beBHA=="
+    },
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApVVJUAH7Q3x2+G7JOolVThqos2qgR3iLjICltdJdIDqcbObmJBAT5L3wdw3MKCVNHmCKQ4QR7LbnI6vm5IrAu6wTK7arrspoOxrrXqwXmGr7REPEnmlLfSW1l5UPJUOWsCkFfEjhyrSDsLYk6ewqUbvBf7QYAGkpxQ1+1SmNNQzHwJm01Y4N5477pZmsp6l8Na9BK1ZgDIC10ZyxcRnDulx6oIc2Hlpu1JPg6WSc4kYbcGSyC8dUS8ZdimTQ1sG55qMpx8PXeH7gG0O8QbLhymo5Tnhk/EXrV7UOVbSEWiGiimXvUCOYmX1RA/oivq1eoHOFpnx00KOKw36KJ18pWwIDAQAB",
+      "n_prefix_hex": "a555495001fb437c"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 2,
+    "url": "https://cp4-testing.cloudflare.com:443",
+    "vendor": "CloudFlare_Testing",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEp2qj5dF70XrvK/MEETesFIIY2BEDliQs433W1i1MZTV78bpsdaI24IaakIee8QewtvNJqInNlfl+8Dfa7beBHA=="
+    },
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApVVJUAH7Q3x2+G7JOolVThqos2qgR3iLjICltdJdIDqcbObmJBAT5L3wdw3MKCVNHmCKQ4QR7LbnI6vm5IrAu6wTK7arrspoOxrrXqwXmGr7REPEnmlLfSW1l5UPJUOWsCkFfEjhyrSDsLYk6ewqUbvBf7QYAGkpxQ1+1SmNNQzHwJm01Y4N5477pZmsp6l8Na9BK1ZgDIC10ZyxcRnDulx6oIc2Hlpu1JPg6WSc4kYbcGSyC8dUS8ZdimTQ1sG55qMpx8PXeH7gG0O8QbLhymo5Tnhk/EXrV7UOVbSEWiGiimXvUCOYmX1RA/oivq1eoHOFpnx00KOKw36KJ18pWwIDAQAB",
+      "n_prefix_hex": "a555495001fb437c"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 1,
+    "url": "https://privacy-gateway.cloudflare.com:443",
+    "vendor": "CloudFlare_OHTTP",
+    "pin_tls": null,
+    "token_key": null,
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 3,
+    "url": "https://apple-relay.cloudflare.com:443",
+    "vendor": "CloudFlare_OHTTP_Relay",
+    "pin_tls": null,
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApVVJUAH7Q3x2+G7JOolVThqos2qgR3iLjICltdJdIDqcbObmJBAT5L3wdw3MKCVNHmCKQ4QR7LbnI6vm5IrAu6wTK7arrspoOxrrXqwXmGr7REPEnmlLfSW1l5UPJUOWsCkFfEjhyrSDsLYk6ewqUbvBf7QYAGkpxQ1+1SmNNQzHwJm01Y4N5477pZmsp6l8Na9BK1ZgDIC10ZyxcRnDulx6oIc2Hlpu1JPg6WSc4kYbcGSyC8dUS8ZdimTQ1sG55qMpx8PXeH7gG0O8QbLhymo5Tnhk/EXrV7UOVbSEWiGiimXvUCOYmX1RA/oivq1eoHOFpnx00KOKw36KJ18pWwIDAQAB",
+      "n_prefix_hex": "a555495001fb437c"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 3,
+    "url": "https://apple-carry-relay.cloudflare.com:443",
+    "vendor": "CloudFlare_OHTTP_Relay_Carry",
+    "pin_tls": null,
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApVVJUAH7Q3x2+G7JOolVThqos2qgR3iLjICltdJdIDqcbObmJBAT5L3wdw3MKCVNHmCKQ4QR7LbnI6vm5IrAu6wTK7arrspoOxrrXqwXmGr7REPEnmlLfSW1l5UPJUOWsCkFfEjhyrSDsLYk6ewqUbvBf7QYAGkpxQ1+1SmNNQzHwJm01Y4N5477pZmsp6l8Na9BK1ZgDIC10ZyxcRnDulx6oIc2Hlpu1JPg6WSc4kYbcGSyC8dUS8ZdimTQ1sG55qMpx8PXeH7gG0O8QbLhymo5Tnhk/EXrV7UOVbSEWiGiimXvUCOYmX1RA/oivq1eoHOFpnx00KOKw36KJ18pWwIDAQAB",
+      "n_prefix_hex": "a555495001fb437c"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 3,
+    "url": "https://staging.apple-carry-relay.cloudflare.com:443",
+    "vendor": "CloudFlare_OHTTP_Relay_Carry_Staging",
+    "pin_tls": null,
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApVVJUAH7Q3x2+G7JOolVThqos2qgR3iLjICltdJdIDqcbObmJBAT5L3wdw3MKCVNHmCKQ4QR7LbnI6vm5IrAu6wTK7arrspoOxrrXqwXmGr7REPEnmlLfSW1l5UPJUOWsCkFfEjhyrSDsLYk6ewqUbvBf7QYAGkpxQ1+1SmNNQzHwJm01Y4N5477pZmsp6l8Na9BK1ZgDIC10ZyxcRnDulx6oIc2Hlpu1JPg6WSc4kYbcGSyC8dUS8ZdimTQ1sG55qMpx8PXeH7gG0O8QbLhymo5Tnhk/EXrV7UOVbSEWiGiimXvUCOYmX1RA/oivq1eoHOFpnx00KOKw36KJ18pWwIDAQAB",
+      "n_prefix_hex": "a555495001fb437c"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 2,
+    "url": "https://us-pst.exp.fastly-masque.net:2495",
+    "vendor": "Fastly",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXgpd/EFaZe97wuQCaCx0/a9XWlRZ2nNKuPjlRZ62HcZGxvpk02ovcJWtn2rG2nDqnHr//yOnDMhVvGuvaLg5uw=="
+    },
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4dpaVfuUyLK7Wb5XCZa67siWikv1QvDgdvNjvuR0VdD9EnWB8G4VbCQCCxxnmMUnORf3uTkmoWn7Vwd8sAmij39wpcHjsXPKkYdjLe/2c6hLyBcFnLFRgOSuZC3TkxPND6Djx39+l4GOQSdSrxwEpNqdQSBUGBHwWux2k379ae423nDrHwQRkgLf2Rej1T1rVSdkC0ETdfplmZ8IQgh8bXmDrR8kFu2xBFbHhmf/QkyqrJNJTAIygddTITvP2V8yVjFhd+OeV1oIfE12pcCLysWPD/BOArOQY0dFiwg15AGEmAvIHiBjSfblT2YtjoCBNSkCpj+9ZnT5rB+d/xlvtQIDAQAB",
+      "n_prefix_hex": "e1da5a55fb94c8b2"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": "https://mask-api.icloud.com/v1/fetchPreferredPath/Fastly?etag=ac83b0cabb123197cf72af80768e92f3"
+  },
+  {
+    "kind": 2,
+    "url": "https://debug.exp.fastly-masque.net:2495",
+    "vendor": "Fastly_Debug",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXgpd/EFaZe97wuQCaCx0/a9XWlRZ2nNKuPjlRZ62HcZGxvpk02ovcJWtn2rG2nDqnHr//yOnDMhVvGuvaLg5uw=="
+    },
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4dpaVfuUyLK7Wb5XCZa67siWikv1QvDgdvNjvuR0VdD9EnWB8G4VbCQCCxxnmMUnORf3uTkmoWn7Vwd8sAmij39wpcHjsXPKkYdjLe/2c6hLyBcFnLFRgOSuZC3TkxPND6Djx39+l4GOQSdSrxwEpNqdQSBUGBHwWux2k379ae423nDrHwQRkgLf2Rej1T1rVSdkC0ETdfplmZ8IQgh8bXmDrR8kFu2xBFbHhmf/QkyqrJNJTAIygddTITvP2V8yVjFhd+OeV1oIfE12pcCLysWPD/BOArOQY0dFiwg15AGEmAvIHiBjSfblT2YtjoCBNSkCpj+9ZnT5rB+d/xlvtQIDAQAB",
+      "n_prefix_hex": "e1da5a55fb94c8b2"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 2,
+    "url": "https://canary.exp.fastly-masque.net:2495",
+    "vendor": "Fastly_Canary",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXgpd/EFaZe97wuQCaCx0/a9XWlRZ2nNKuPjlRZ62HcZGxvpk02ovcJWtn2rG2nDqnHr//yOnDMhVvGuvaLg5uw=="
+    },
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4dpaVfuUyLK7Wb5XCZa67siWikv1QvDgdvNjvuR0VdD9EnWB8G4VbCQCCxxnmMUnORf3uTkmoWn7Vwd8sAmij39wpcHjsXPKkYdjLe/2c6hLyBcFnLFRgOSuZC3TkxPND6Djx39+l4GOQSdSrxwEpNqdQSBUGBHwWux2k379ae423nDrHwQRkgLf2Rej1T1rVSdkC0ETdfplmZ8IQgh8bXmDrR8kFu2xBFbHhmf/QkyqrJNJTAIygddTITvP2V8yVjFhd+OeV1oIfE12pcCLysWPD/BOArOQY0dFiwg15AGEmAvIHiBjSfblT2YtjoCBNSkCpj+9ZnT5rB+d/xlvtQIDAQAB",
+      "n_prefix_hex": "e1da5a55fb94c8b2"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 1,
+    "url": "https://ohttp-relay1.fastly-edge.com:443",
+    "vendor": "Fastly_OHTTP",
+    "pin_tls": null,
+    "token_key": null,
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 1,
+    "url": "https://ohttp-relay2.fastly-edge.com:443",
+    "vendor": "Fastly_OHTTP_Canary",
+    "pin_tls": null,
+    "token_key": null,
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 3,
+    "url": "https://apple-relay.fastly-edge.com:443",
+    "vendor": "Fastly_OHTTP_Relay",
+    "pin_tls": null,
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4dpaVfuUyLK7Wb5XCZa67siWikv1QvDgdvNjvuR0VdD9EnWB8G4VbCQCCxxnmMUnORf3uTkmoWn7Vwd8sAmij39wpcHjsXPKkYdjLe/2c6hLyBcFnLFRgOSuZC3TkxPND6Djx39+l4GOQSdSrxwEpNqdQSBUGBHwWux2k379ae423nDrHwQRkgLf2Rej1T1rVSdkC0ETdfplmZ8IQgh8bXmDrR8kFu2xBFbHhmf/QkyqrJNJTAIygddTITvP2V8yVjFhd+OeV1oIfE12pcCLysWPD/BOArOQY0dFiwg15AGEmAvIHiBjSfblT2YtjoCBNSkCpj+9ZnT5rB+d/xlvtQIDAQAB",
+      "n_prefix_hex": "e1da5a55fb94c8b2"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 3,
+    "url": "https://apple-carry-relay.fastly-edge.com:443",
+    "vendor": "Fastly_OHTTP_Relay_Carry",
+    "pin_tls": null,
+    "token_key": {
+      "type": "rsa-2048",
+      "spki_b64": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4dpaVfuUyLK7Wb5XCZa67siWikv1QvDgdvNjvuR0VdD9EnWB8G4VbCQCCxxnmMUnORf3uTkmoWn7Vwd8sAmij39wpcHjsXPKkYdjLe/2c6hLyBcFnLFRgOSuZC3TkxPND6Djx39+l4GOQSdSrxwEpNqdQSBUGBHwWux2k379ae423nDrHwQRkgLf2Rej1T1rVSdkC0ETdfplmZ8IQgh8bXmDrR8kFu2xBFbHhmf/QkyqrJNJTAIygddTITvP2V8yVjFhd+OeV1oIfE12pcCLysWPD/BOArOQY0dFiwg15AGEmAvIHiBjSfblT2YtjoCBNSkCpj+9ZnT5rB+d/xlvtQIDAQAB",
+      "n_prefix_hex": "e1da5a55fb94c8b2"
+    },
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 2,
+    "url": "https://tether.edge.apple:443",
+    "vendor": "EdgeHog",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9rMapIvxTBLGEfdFpzoV1DhsdPYY3D2z8EtYDkxSk46wTbcTk7BlreoVCfRjhnM62JJtVpwYIkZZTZI9++srMQ=="
+    },
+    "token_key": null,
+    "protocol": "RFC9298",
+    "preferred_path": null
+  },
+  {
+    "kind": 2,
+    "url": "https://a.tthr.apple.com:443",
+    "vendor": "EdgeHog_Weather_China_A",
+    "pin_tls": {
+      "type": "ec-secp256r1",
+      "spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9rMapIvxTBLGEfdFpzoV1DhsdPYY3D2z8EtYDkxSk46wTbcTk7BlreoVCfRjhnM62JJtVpwYIkZZTZI9++srMQ=="
+    },
+    "token_key": null,
+    "protocol": "RFC9298",
+    "preferred_path": null
+  }
+]

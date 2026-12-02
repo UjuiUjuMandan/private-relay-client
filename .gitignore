@@ -1,0 +1,27 @@
+# live bearer credentials — never commit
+tokens/
+
+# build artifacts
+relayd
+*.dylib
+__pycache__/
+tools/fridaenv/
+
+# raw fetched configs (rebuildable via tools/fetch_config.py)
+config/
+config-now/
+config-us/
+config-us-sub/
+config-home/*.der
+config-home/*.pb
+
+# logs
+*.log
+
+# private operational notes (machine-specific)
+HANDOFF.md
+RESEARCH.md
+research/
+
+# macOS noise
+.DS_Store

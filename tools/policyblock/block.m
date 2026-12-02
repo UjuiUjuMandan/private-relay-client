@@ -1,0 +1,482 @@
+// policyblock.m — loaded into networkserviceproxy via DYLD_INSERT_LIBRARIES.
+// 1. BLOCKS the user-facing divert-policy installers of NSPPrivacyProxyPolicyHandler
+//    (kernel flow-divert never installed → no DNS/Safari/HTTP takeover), while NSP
+//    stays Active and mints tokens.
+// 2. CAPTURES each mint cycle to a log file so the bundle can be assembled without
+//    any user traffic:
+//      REQ <hex>   — fetchAuthTokens request body (keyID f2 + EMs f3)
+//      RNG <hex>   — 32-byte SecRandomCopyBytes / arc4random_buf outputs (msg candidates)
+//      SIG <hex>   — 256-byte activation-response sigs (index-paired with EMs)
+//
+// Build:
+//   clang -dynamiclib -framework Foundation -fobjc-arc -O2 \
+//         -arch arm64 -arch arm64e -o policyblock.dylib policyblock.m
+//   codesign --force --sign - policyblock.dylib
+#import <Foundation/Foundation.h>
+#import <os/log.h>
+#import <objc/runtime.h>
+#import "good_config_embed.h"
+#import <objc/message.h>
+#include <mach-o/dyld.h>
+#include <dlfcn.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <pthread.h>
+
+#define DYLD_INTERPOSE(_replacement, _replacee) \
+    __attribute__((used)) static struct { const void* replacement; const void* replacee; } \
+    _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = \
+    { (const void*)(unsigned long)&_replacement, (const void*)(unsigned long)&_replacee };
+
+static pthread_mutex_t g_loglock = PTHREAD_MUTEX_INITIALIZER;
+static FILE *g_log = NULL;
+static FILE *mintlog(void) {
+    if (!g_log) {
+        const char *p = getenv("POLICYBLOCK_LOG");
+        if (!p) p = "/Users/v/git/private-relay-client/tokens/mint_events.log";
+        g_log = fopen(p, "a");
+    }
+    return g_log;
+}
+static void wline(const char *tag, const unsigned char *buf, int len) {
+    FILE *f = mintlog();
+    char *hex = NULL;
+    if (len > 0 && len < 262144) {
+        hex = (char *)malloc((size_t)len * 2 + 2);
+        if (hex) {
+            static const char *d = "0123456789abcdef";
+            for (int i = 0; i < len; i++) { hex[2*i] = d[buf[i] >> 4]; hex[2*i+1] = d[buf[i] & 15]; }
+            hex[2*len] = 0;
+        }
+    }
+    if (f) {
+        pthread_mutex_lock(&g_loglock);
+        fprintf(f, "%s %s\n", tag, hex ? hex : "");
+        fflush(f);
+        pthread_mutex_unlock(&g_loglock);
+    }
+    // NSP's sandbox denies file writes; the unified log redacts %s dynamic
+    // strings — os_log with %{public}s survives both. log show truncates
+    // dynamic strings > 1024 chars with "<...>", so keep chunks at 900.
+    if (hex && *hex) {
+        size_t hl = strlen(hex);
+        if (hl <= 900) {
+            os_log(OS_LOG_DEFAULT, "[pb-cap] %s %{public}s", tag, hex);
+        } else {
+            size_t nch = (hl + 899) / 900;
+            for (size_t c = 0, off = 0; c < nch; c++, off += 900) {
+                size_t n = (hl - off < 900) ? hl - off : 900;
+                char piece[904];
+                memcpy(piece, hex + off, n); piece[n] = 0;
+                os_log(OS_LOG_DEFAULT, "[pb-cap] %{public}s|c%03zu/%03zu %{public}s", tag, c + 1, nch, piece);
+            }
+        }
+    }
+    if (hex) free(hex);
+}
+
+// ---- good config (served instead of the region-broken fetchConfigFile) ----
+static unsigned char *g_goodcfg = NULL;
+static int g_goodcfg_len = 0;
+static void load_goodcfg(void) {
+    // NSP's sandbox denies fopen — embed the known-good config bytes in the
+    // binary (tools/policyblock/good_config.bin via xxd -i).
+    if (g_goodcfg) return;
+    g_goodcfg = good_config_bin;
+    g_goodcfg_len = (int)sizeof(good_config_bin);
+}
+
+// ---- policy block ----
+static void stub_imp(id self, SEL _cmd, id a, id b, id c) { }
+
+// ---- setHTTPBody swizzle ----
+static IMP g_orig_setHTTPBody = NULL;
+static void our_setHTTPBody(id self, SEL _cmd, NSData *body) {
+    @try {
+        if (body && [body length] > 0 && [body length] < 200000) {
+            id url = ((id(*)(id, SEL))objc_msgSend)(self, sel_registerName("URL"));
+            if (url) {
+                const char *u = [[url description] UTF8String];
+                if (u && strstr(u, "fetchAuthTokens")) {
+                    wline("REQ", (const unsigned char *)[body bytes], (int)[body length]);
+                }
+            }
+        }
+    } @catch (NSException *e) {}
+    if (g_orig_setHTTPBody) ((void(*)(id, SEL, NSData*))g_orig_setHTTPBody)(self, _cmd, body);
+}
+
+// ---- activation response swizzle ----
+static IMP g_orig_addAct = NULL;
+static IMP g_orig_readFrom = NULL;
+static BOOL our_readFrom(id self, SEL _cmd, id data) {
+    @try {
+        if (data) {
+            unsigned long len = ((unsigned long(*)(id, SEL))objc_msgSend)(data, sel_registerName("length"));
+            if (len > 0 && len < 262144) {
+                const unsigned char *bytes = (const unsigned char *)((const void*(*)(id, SEL))objc_msgSend)(data, sel_registerName("bytes"));
+                if (bytes) wline("RSP", bytes, (int)len);
+            }
+        }
+    } @catch (NSException *e) {}
+    if (g_orig_readFrom) return ((BOOL(*)(id, SEL, id))g_orig_readFrom)(self, _cmd, data);
+    return YES;
+}
+static IMP g_orig_dtReq = NULL, g_orig_upData = NULL, g_orig_upDataHandler = NULL;
+static IMP g_orig_setHTTPBodyStream = NULL;
+static void our_setHTTPBodyStream(id self, SEL _cmd, id stream) {
+    @try {
+        id url = ((id(*)(id, SEL))objc_msgSend)(self, sel_registerName("URL"));
+        if (url) {
+            const char *u = [[((id(*)(id, SEL))objc_msgSend)(url, sel_registerName("absoluteString")) description] UTF8String];
+            if (u) wline("BODYS", (const unsigned char *)u, (int)strlen(u));
+        }
+    } @catch (NSException *e) {}
+    if (g_orig_setHTTPBodyStream) ((void(*)(id, SEL, id))g_orig_setHTTPBodyStream)(self, _cmd, stream);
+}
+static void tap_fetchAuthTokens_request(id request, id bodyData, const char *via) {
+    @try {
+        id url = request ? ((id(*)(id, SEL))objc_msgSend)(request, sel_registerName("URL")) : nil;
+        if (!url) return;
+        const char *u = [[((id(*)(id, SEL))objc_msgSend)(url, sel_registerName("absoluteString")) description] UTF8String];
+        if (!u || !strstr(u, "fetchAuthTokens")) return;
+        wline("REQURL", (const unsigned char *)u, (int)strlen(u));
+        if (bodyData && [bodyData isKindOfClass:[NSData class]]) {
+            wline(via, (const unsigned char *)[bodyData bytes], (int)[bodyData length]);
+        }
+    } @catch (NSException *e) {}
+}
+static id our_dtReq(id self, SEL _cmd, id request) {
+    tap_fetchAuthTokens_request(request, ((id(*)(id, SEL))objc_msgSend)(request, sel_registerName("HTTPBody")), "REQ");
+    return g_orig_dtReq ? ((id(*)(id, SEL, id))g_orig_dtReq)(self, _cmd, request) : nil;
+}
+static id our_upData(id self, SEL _cmd, id request, id data) {
+    tap_fetchAuthTokens_request(request, data, "REQ2");
+    return g_orig_upData ? ((id(*)(id, SEL, id, id))g_orig_upData)(self, _cmd, request, data) : nil;
+}
+static id our_upDataHandler(id self, SEL _cmd, id request, id data, void *handler) {
+    tap_fetchAuthTokens_request(request, data, "REQ2");
+    return g_orig_upDataHandler ? ((id(*)(id, SEL, id, id, void *))g_orig_upDataHandler)(self, _cmd, request, data, handler) : nil;
+}
+// dispatch_data may be a subrange of a larger buffer: create_map returns the
+// PARENT buffer start (we were capturing heap structs, not sigs). The block
+// form of dispatch_data_apply visits exactly the subrange bytes.
+static void dump_proxytoken_stores(void);
+static id our_addActivated(id self, SEL _cmd, void *d) {
+    @try {
+        if (d) {
+            dispatch_data_t dd = (dispatch_data_t)d;
+            if (dispatch_data_get_size(dd) == 256) {
+                unsigned char *buf = (unsigned char *)malloc(256);
+                __block size_t off = 0;
+                dispatch_data_apply(dd, ^bool(dispatch_data_t region, size_t pos, const void *buffer, size_t size) {
+                    size_t n = size; if (off + n > 256) n = 256 - off;
+                    memcpy(buf + off, buffer, n); off += n; return true;
+                });
+                if (off == 256) wline("SIG", buf, 256);
+                free(buf);
+            }
+        }
+    } @catch (NSException *e) {}
+    id r = g_orig_addAct ? ((id(*)(id, SEL, void*))g_orig_addAct)(self, _cmd, d) : nil;
+    // stores were just rewritten by this activation — dump them now
+    dump_proxytoken_stores();
+    return r;
+}
+
+
+// Apple_Relay / Apple_Native_Relay: 64-byte ECDSA sigs arrive via
+// addAuxiliaryAuthArray: (index-paired with the request's 256B messages)
+static IMP g_orig_addAux = NULL;
+static id our_addAux(id self, SEL _cmd, void *d) {
+    @try {
+        if (d) {
+            dispatch_data_t dd = (dispatch_data_t)d;
+            size_t sz = dispatch_data_get_size(dd);
+            if (sz > 0 && sz <= 1024) {
+                unsigned char *buf = (unsigned char *)malloc(sz);
+                __block size_t off = 0;
+                dispatch_data_apply(dd, ^bool(dispatch_data_t region, size_t pos, const void *buffer, size_t size) {
+                    size_t n = size; if (off + n > sz) n = sz - off;
+                    memcpy(buf + off, buffer, n); off += n; return true;
+                });
+                if (off == sz) {
+                    char tag[32]; snprintf(tag, sizeof(tag), "AUX%zu", sz);
+                    wline(tag, buf, (int)sz);
+                }
+                free(buf);
+            }
+        }
+    } @catch (NSException *e) {}
+    return g_orig_addAux ? ((id(*)(id, SEL, void*))g_orig_addAux)(self, _cmd, d) : nil;
+}
+
+
+// which response header does NSP read the config etag from?
+static IMP g_orig_hdrField = NULL;
+static id our_valueForHTTPHeaderField(id self, SEL _cmd, id field) {
+    @try {
+        id url = ((id(*)(id, SEL))objc_msgSend)(self, sel_registerName("URL"));
+        if (url && field) {
+            const char *u = [[((id(*)(id, SEL))objc_msgSend)(url, sel_registerName("absoluteString")) description] UTF8String];
+            if (u && strstr(u, "fetchConfigFile")) {
+                const char *f = ((const char*(*)(id, SEL))objc_msgSend)(field, sel_registerName("UTF8String"));
+                if (f) wline("HDR", (const unsigned char *)f, (int)strlen(f));
+            }
+        }
+    } @catch (NSException *e) {}
+    return g_orig_hdrField ? ((id(*)(id, SEL, id))g_orig_hdrField)(self, _cmd, field) : nil;
+}
+
+// ---- C interpose: RNG taps ----
+// Call the original? NO — dlsym resolves back to the interposed wrapper
+// (recursion crash, seen in malloc init). getentropy(2) is the same kernel
+// CSPRNG and cannot recurse through the interpose table.
+#include <sys/random.h>
+static int fill_random(unsigned char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        size_t n = len - off > 256 ? 256 : len - off;
+        if (getentropy(buf + off, n) != 0) return -1;
+        off += n;
+    }
+    return 0;
+}
+// REAL signature: OSStatus SecRandomCopyBytes(kSecRandomDefault rnd, size_t count, void *bytes)
+static int my_SecRandomCopyBytes(void *rnd, size_t count, void *bytes) {
+    int r = fill_random((unsigned char *)bytes, count);
+    if (r == 0 && count == 32) wline("RNG", (const unsigned char *)bytes, 32);
+    return r;
+}
+DYLD_INTERPOSE(my_SecRandomCopyBytes, SecRandomCopyBytes)
+
+// ---- SecItem interpose: dump the ProxyToken stores when NSP loads them ----
+static void cstr_from_cf(void *cf, char *out, size_t outlen) {
+    out[0] = 0;
+    if (!cf) return;
+    CFStringRef s = (CFStringRef)cf;
+    if (CFGetTypeID(s) != CFStringGetTypeID()) return;
+    if (!CFStringGetCString(s, out, (CFIndex)outlen, kCFStringEncodingUTF8)) out[0] = 0;
+}
+
+static void dump_kc_dict(CFDictionaryRef d, CFIndex idx) {
+    CFStringRef svce = (CFStringRef)CFDictionaryGetValue(d, CFSTR("svce"));
+    char svc[128]; cstr_from_cf(svce, svc, sizeof(svc));
+    if (!strstr(svc, "ProxyToken") && !strstr(svc, "networkserviceproxy")) return;
+    CFStringRef acct = (CFStringRef)CFDictionaryGetValue(d, CFSTR("acct"));
+    CFDataRef data = (CFDataRef)CFDictionaryGetValue(d, CFSTR("r_Data"));
+    char acc[128]; cstr_from_cf(acct, acc, sizeof(acc));
+    if (data && CFGetTypeID(data) == CFDataGetTypeID()) {
+        char tag[160];
+        snprintf(tag, sizeof(tag), "KC|%s|%ld|%ld", acc, (long)idx, (long)CFDataGetLength(data));
+        wline(tag, CFDataGetBytePtr(data), (int)CFDataGetLength(data));
+    }
+}
+
+static OSStatus my_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+    OSStatus rc = SecItemCopyMatching(query, result);
+    @try {
+        if (rc == errSecSuccess && result && *result) {
+            CFTypeRef r = *result;
+            CFTypeID tid = CFGetTypeID(r);
+            if (tid == CFArrayGetTypeID()) {
+                CFArrayRef arr = (CFArrayRef)r;
+                for (CFIndex i = 0; i < CFArrayGetCount(arr); i++) {
+                    CFTypeRef it = CFArrayGetValueAtIndex(arr, i);
+                    if (it && CFGetTypeID(it) == CFDictionaryGetTypeID()) dump_kc_dict((CFDictionaryRef)it, i);
+                }
+            } else if (tid == CFDictionaryGetTypeID()) {
+                dump_kc_dict((CFDictionaryRef)r, 0);
+            }
+        }
+    } @catch (NSException *e) {}
+    return rc;
+}
+DYLD_INTERPOSE(my_SecItemCopyMatching, SecItemCopyMatching)
+
+static void my_arc4random_buf(void *buf, size_t len) {
+    fill_random((unsigned char *)buf, len);
+    if (len == 32) wline("RNG", (const unsigned char *)buf, 32);
+}
+DYLD_INTERPOSE(my_arc4random_buf, arc4random_buf)
+
+// ---- config fetch interception ----
+static IMP g_orig_dataTaskReq = NULL;  // dataTaskWithRequest:completionHandler:
+static IMP g_orig_dataTaskURL = NULL;  // dataTaskWithURL:completionHandler:
+static SEL  g_sel_req = NULL, g_sel_url = NULL;
+static id our_dataTask(id self, SEL _cmd, id requestOrURL, void (^handler)(NSData *, NSURLResponse *, NSError *)) {
+    @try {
+        id dbgurl = (_cmd == g_sel_url && requestOrURL) ? requestOrURL
+                    : ((id(*)(id, SEL))objc_msgSend)(requestOrURL, sel_registerName("URL"));
+        if (dbgurl) {
+            const char *du = [[((id(*)(id, SEL))objc_msgSend)(dbgurl, sel_registerName("absoluteString")) description] UTF8String];
+            char tag[64]; snprintf(tag, sizeof(tag), "DT|%.24s", sel_getName(_cmd));
+            if (du) wline(tag, (const unsigned char *)du, (int)strlen(du));
+            if (du && strstr(du, "fetchAuthTokens") && requestOrURL) {
+                id body = ((id(*)(id, SEL))objc_msgSend)(requestOrURL, sel_registerName("HTTPBody"));
+                if (body && [body isKindOfClass:[NSData class]] && [body length] > 0) {
+                    wline("REQD", (const unsigned char *)[body bytes], (int)[body length]);
+                }
+            }
+        }
+        if (!g_goodcfg) load_goodcfg();
+        if (g_goodcfg) {
+            id url;
+            if (g_sel_url && _cmd == g_sel_url) {
+                url = requestOrURL;
+            } else {
+                url = ((id(*)(id, SEL))objc_msgSend)(requestOrURL, sel_registerName("URL"));
+            }
+            if (url) {
+                const char *u = [[((id(*)(id, SEL))objc_msgSend)(url, sel_registerName("absoluteString")) description] UTF8String];
+                if (u && strstr(u, "fetchConfigFile")) {
+                    // The wire body carries an ~8.5 KB signature envelope we cannot
+                    // fabricate (NSP stores only the inner config). Instead FAIL the
+                    // fetch: NSP then falls back to the stored (good) config — the
+                    // same fallback that made the 08:04 and 08:42 mints work when
+                    // the network path was failing. A real fetch would apply the
+                    // broken CN config and stop the relay from minting.
+                    if (handler) {
+                        id err = ((id(*)(id, SEL, id, long, id))objc_msgSend)(
+                            objc_getClass("NSError"), sel_registerName("errorWithDomain:code:userInfo:"),
+                            @"NSURLErrorDomain", (long)-1009, nil);
+                        handler(nil, nil, err);
+                    }
+                    wline("CFGFAIL", (const unsigned char *)"fetch", 5);
+                    return nil; // NSP treats nil task as no-op; handler already invoked
+                }
+            }
+        }
+    } @catch (NSException *e) {}
+        if (_cmd == g_sel_url)
+        return g_orig_dataTaskURL ? ((id(*)(id, SEL, id, void*))g_orig_dataTaskURL)(self, _cmd, requestOrURL, handler) : nil;
+    return g_orig_dataTaskReq ? ((id(*)(id, SEL, id, void*))g_orig_dataTaskReq)(self, _cmd, requestOrURL, handler) : nil;
+}
+
+
+// arm64e-safe hook: method_setImplementation returns the ORIGINAL IMP
+// re-signed for plain function-pointer calls (blraaz, zero discriminator).
+// Capturing via method_getImplementation instead yields a method-IMP-signed
+// pointer whose auth FAILS in a blraaz — the PAC crash we chased all night.
+static int g_hooked = 0;
+static IMP hook_method(Class c, const char *selName, IMP shim, IMP *store) {
+    Method m = class_getInstanceMethod(c, sel_registerName(selName));
+    if (!m) return NULL;
+    if (method_getImplementation(m) == shim) return NULL;  // already hooked
+    IMP old = method_setImplementation(m, shim);
+    if (store && *store == NULL) *store = old;
+    g_hooked++;
+    return old;
+}
+
+
+// ---- ProxyToken store dump: run the same SecItem query NSP uses and pour the
+// decrypted stores into the unified log (public hex). Runs once, shortly after
+// spawn, on a background queue (keychain/XPC ready by then).
+static void dump_proxytoken_stores(void) {
+    @try {
+        CFStringRef cls = CFSTR("class"), genp = CFSTR("genp"), svce = CFSTR("svce");
+        NSMutableDictionary *qd = [NSMutableDictionary dictionary];
+        qd[(__bridge NSString *)cls] = (__bridge NSString *)genp;
+        qd[(__bridge NSString *)svce] = @"com.apple.NetworkServiceProxy.ProxyToken";
+        qd[@"r_Data"] = @YES; qd[@"r_Attributes"] = @YES; qd[@"m_Limit"] = @"m_LimitAll";
+        CFDictionaryRef q = (__bridge CFDictionaryRef)qd;
+        CFTypeRef result = NULL;
+        OSStatus rc = SecItemCopyMatching(q, &result);
+        if (rc != errSecSuccess || !result) {
+            os_log(OS_LOG_DEFAULT, "[pb-cap] STORE query failed rc=%d", rc);
+            return;
+        }
+        CFArrayRef arr = NULL;
+        if (CFGetTypeID(result) == CFArrayGetTypeID()) arr = (CFArrayRef)result;
+        CFIndex n = arr ? CFArrayGetCount(arr) : 1;
+        for (CFIndex i = 0; i < n; i++) {
+            CFTypeRef it = arr ? CFArrayGetValueAtIndex(arr, i) : result;
+            if (!it || CFGetTypeID(it) != CFDictionaryGetTypeID()) continue;
+            CFDictionaryRef d = (CFDictionaryRef)it;
+            CFDataRef data = (CFDataRef)CFDictionaryGetValue(d, CFSTR("v_Data"));
+            CFStringRef acct = (CFStringRef)CFDictionaryGetValue(d, CFSTR("acct"));
+            if (!data || CFGetTypeID(data) != CFDataGetTypeID()) continue;
+            char acc[128] = "?"; CFStringGetCString(acct, acc, 128, kCFStringEncodingUTF8);
+            long len = (long)CFDataGetLength(data);
+            const unsigned char *bytes = CFDataGetBytePtr(data);
+            char tag[160]; snprintf(tag, sizeof(tag), "STORE|%s|%ld", acc, len);
+            // chunked public-hex dump
+            size_t hl = (size_t)len * 2;
+            char *hex = (char *)malloc(hl + 2);
+            static const char *dig = "0123456789abcdef";
+            for (long k = 0; k < len; k++) { hex[2*k] = dig[bytes[k] >> 4]; hex[2*k+1] = dig[bytes[k] & 15]; }
+            hex[hl] = 0;
+            size_t nch = (hl + 899) / 900;
+            for (size_t c = 0, off = 0; c < nch; c++, off += 900) {
+                size_t m = (hl - off < 900) ? hl - off : 900;
+                char piece[904]; memcpy(piece, hex + off, m); piece[m] = 0;
+                os_log(OS_LOG_DEFAULT, "[pb-cap] %{public}s|c%03zu/%03zu %{public}s", tag, c + 1, nch, piece);
+            }
+            free(hex);
+        }
+        if (arr) CFRelease(arr); else CFRelease(result);
+    } @catch (NSException *e) {}
+}
+
+__attribute__((constructor))
+static void policyblock_init(void) {
+    char path[1024];
+    uint32_t size = sizeof(path);
+    if (_NSGetExecutablePath(path, &size) != 0) return;
+    if (!strstr(path, "networkserviceproxy")) return;
+
+    int hooked = 0;
+    Class C = objc_getClass("NSPPrivacyProxyPolicyHandler");
+    if (!C) return;
+
+    const char *sels[] = {
+        "addObliviousProxyAgent:processes:hostname:",
+        "addProxiedContentAgent:maps:",
+        "addPreferredProxy:agentUUID:withDomainFilter:",
+        "addNetworkDiscoveryProxyAgent:with:",
+    };
+    IMP imp = (IMP)stub_imp;
+    int blocked = 0;
+    for (unsigned long i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
+        SEL s = sel_registerName(sels[i]);
+        Method m = class_getInstanceMethod(C, s);
+        if (m) { method_setImplementation(m, imp); blocked++; }
+    }
+
+    hook_method(objc_getClass("NSMutableURLRequest"), "setHTTPBody:",
+                (IMP)our_setHTTPBody, &g_orig_setHTTPBody);
+    Class respCls = objc_getClass("NSPPrivacyProxyTokenActivationResponse");
+    hook_method(respCls, "addActivatedTokenList:", (IMP)our_addActivated, &g_orig_addAct);
+    // full raw response dump (protobuf parse entry) — covers whatever path
+    // assembles the token lists today
+    hook_method(respCls, "readFrom:", (IMP)our_readFrom, &g_orig_readFrom);
+    hook_method(respCls, "addAuxiliaryAuthArray:", (IMP)our_addAux, &g_orig_addAux);
+    hook_method(objc_getClass("NSHTTPURLResponse"), "valueForHTTPHeaderField:", (IMP)our_valueForHTTPHeaderField, &g_orig_hdrField);
+    // probe: bodies attached as streams (setHTTPBodyStream) — the likely path
+    // for the requests whose bodies never hit setHTTPBody:
+    hook_method(objc_getClass("NSMutableURLRequest"), "setHTTPBodyStream:",
+                (IMP)our_setHTTPBodyStream, &g_orig_setHTTPBodyStream);
+    // delegate-variant task creation (no completion handler) — request bodies
+    hook_method(objc_getClass("__NSCFURLSession"), "dataTaskWithRequest:",
+                (IMP)our_dtReq, &g_orig_dtReq);
+    hook_method(objc_getClass("__NSCFURLSession"), "uploadTaskWithRequest:fromData:",
+                (IMP)our_upData, &g_orig_upData);
+    hook_method(objc_getClass("__NSCFURLSession"), "uploadTaskWithRequest:fromData:completionHandler:",
+                (IMP)our_upDataHandler, &g_orig_upDataHandler);
+    const char *sessClsNames[] = { "__NSCFURLSession", "__NSURLSessionLocal", "NSURLSession" };
+    const char *taskSels[] = { "dataTaskWithRequest:completionHandler:", "dataTaskWithURL:completionHandler:" };
+    for (unsigned long c = 0; c < sizeof(sessClsNames)/sizeof(sessClsNames[0]); c++) {
+        Class SC = objc_getClass(sessClsNames[c]);
+        if (!SC) continue;
+        IMP o1 = hook_method(SC, taskSels[0], (IMP)our_dataTask, &g_orig_dataTaskReq);
+        if (o1 && !g_sel_req) g_sel_req = sel_registerName(taskSels[0]);
+        IMP o2 = hook_method(SC, taskSels[1], (IMP)our_dataTask, &g_orig_dataTaskURL);
+        if (o2 && !g_sel_url) g_sel_url = sel_registerName(taskSels[1]);
+    }
+    NSLog(@"[policyblock] blocked %d installers, %d task hooks, capture+config armed (goodcfg=%d bytes)", blocked, g_hooked, g_goodcfg_len);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{ dump_proxytoken_stores(); });
+
+}
