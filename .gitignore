@@ -17,9 +17,6 @@ config-home/
 # logs
 *.log
 
-# private operational notes (machine-specific)
-HANDOFF.md
-RESEARCH.md
 research/
 
 # macOS noise
