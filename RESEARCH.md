@@ -21,7 +21,7 @@ Verified live on this machine (macOS 27.2, arm64) unless noted. Primary sources:
 | Token attestation | `https://attester.gateway.icloud.com/token-request` | BAA (Secure Enclave device cert) |
 | Preferred path (per vendor) | `https://mask-api.icloud.com/v1/fetchPreferredPath/{CloudFlare,Fastly}?etag=…` | from config |
 | Relay ingress (H3/QUIC) | `mask.icloud.com:443`, `mask-ic1.icloud.com:443` | Akamai/Apple edge |
-| Relay ingress (H2 fallback) | `mask-h2.icloud.com:443` | Apple edge 17.248.0.0/14 |
+| Relay ingress (H2 fallback) | `mask-h2.icloud.com:443` | Apple edge 17.248.0.0/14. **Never dialed in practice**: with h3 fully blocked (nft saddr UDP 443+2495 drop) the client hard-fails (`error 1301 from WebKit.Networking for MultiHop agent`), NSP retries QUIC only — this macOS build has no h2 data-plane fallback. Real fallback semantics = h3→h2 on the same port of a vendor edge (proven: `us-pst.exp.fastly-masque.net:2495` accepts h2 CONNECT) |
 | Path probing | `probe.icloud.com`, `netcts.cdn-apple.com`, `pong.icloud.com/probe` | |
 | Egress (from config) | `cp4.cloudflare.com:443`, `apple-relay.cloudflare.com`, `apple-relay.fastly-edge.com`, `apple-relay.akamaized.net`, `apple-relay.apple.com`, `apple-carry-relay.{cloudflare,fastly-edge}.com`, `a.tthr.apple.com`, `q1.<region>.gh-g.v1.akaquill.net:443` (Akamai per-geohash) | |
 | ODoH | `https://odoh.cloudflare-dns.com/dns-query`, target `/?targethost=apple.ohttp.cloudflare-dns.com&targetpath=/gateway` | from config |
@@ -48,7 +48,7 @@ f5: main message
   token section:
     f2: fetchAuthTokens URL
     f3: attester URL
-    f5: captcha domains (challenges.cloudflare.com, hcaptcha.com, recaptcha.net, …)
+    f5: captcha domains (challenges.cloudflare.com, hcaptcha.com, recaptcha.net, challenges.forter.com, challenges.captcha-go.com)
     f7: per-vendor token config (tis.gateway.icloud.com / rts.gateway… / itunes token services;
         contains RSA blind-sig public keys + validity timestamps + key IDs)
   proxy servers (repeated msg):
