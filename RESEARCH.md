@@ -874,3 +874,42 @@ policyblock dylib splits them.
 - regionguard: re-bootstrapped (config backstop). DYLD_INSERT setenv is
   session-scoped (cleared at logout/reboot — re-run:
   launchctl setenv DYLD_INSERT_LIBRARIES <path>).
+
+## 14. Native client hello captured (Dec 2, live) — rotating SNI discovered
+
+Capture: native client session right after NSP respawn (toggle On), en0,
+`/tmp/native.pcap`. The active native data path is **TCP/443 h2 fallback to the
+Apple ingress** (`17.248.195.29`), NOT QUIC, NOT the Fastly edge:
+
+- ALPN: `h2`, `http/1.1`
+- ClientHello = BoringSSL family: GREASE cipher first (0x8a8a), full 20-suite
+  list (incl. 3DES), GREASE keyshare entry, 6 groups (GREASE, X25519MLKEM768,
+  x25519, secp256r1, secp384r1, secp521r1), key shares X25519MLKEM768 + x25519
+- **SNI is a rotating, obfuscated per-session name: `-vm.w24ho41a5jjrp4.sru`**
+  (22 chars) — NOT `mask-h2.icloud.com` / `mask.icloud.com`. Neither name
+  appears in good_config.bin; the name must come from a dynamic channel
+  (likely the OHTTP-encrypted fetchPreferredPath/config response).
+- This likely explains the historic `mask-h2` EOFs: static SNIs are rejected
+  by the ingress edge family.
+
+TLS-stack gate (us-pst.exp.fastly-masque.net:2495, controlled experiments):
+
+| Transport | Flight bytes | Result |
+|---|---|---|
+| Go crypto/tls | Go HPACK | 200 OK (repeatable, any content) |
+| Go crypto/tls | rustls HPACK block (injected) | 200 OK |
+| Go crypto/tls, reordered ciphers / TLS1.3-only | Go HPACK | 200 OK |
+| rustls ring + fresh rustls HPACK | byte-identical Go flight | TARPIT (stream accepted, window granted, response blackholed, close ~10s) |
+| rustls aws-lc-rs (+TLS12, +MLKEM keyshare) | byte-identical Go flight | TARPIT |
+| OpenSSL 4.1 s_client, BoringSSL (boring), Apple native TLS | byte-identical Go flight | TARPIT |
+
+⇒ the edge gates on the TLS ClientHello (fingerprint), passing at least
+Go's crypto/tls and Apple's own stack; content, token, timing, record
+boundaries and hello size are all ruled out (controlled byte-identical
+replays). Mimicry requires emitting Go's exact hello — rustls cannot
+(custom extensions unsupported); boring/openssl custom-ext callbacks can
+try, but extension ORDER is fixed per stack.
+
+Native hello capture + PCAP: `/tmp/native.pcap`, `/tmp/native2.pcap`;
+dissection commands in this section. ClientHello (native) also decoded:
+ciphers GREASE-first; SNI see above; `session_id` 32B random.
