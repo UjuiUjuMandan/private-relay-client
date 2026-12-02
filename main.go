@@ -293,10 +293,34 @@ func loadPairs() error {
 // carrying BOTH proxy-authorization headers (Apple PAT = ingress, exit vendor's
 // RSABSSA/PAT = egress); the ingress validates both and forwards to the
 // client-chosen egress edge.
+// autoExit returns the exit vendor whose bundle token expires latest.
+func autoExit(bun *tokens.Bundle) string {
+	var best string
+	var bestExp time.Time
+	for _, v := range []string{"fastly", "cloudflare", "akamai"} {
+		title := map[string]string{"fastly": "Fastly", "cloudflare": "CloudFlare", "akamai": "Akamai"}[v]
+		b, _, err := tokenChoice(bun, title, "")
+		if err != nil || b.B64 == "" {
+			continue
+		}
+		if b.Expires.After(bestExp) {
+			best, bestExp = v, b.Expires
+		}
+	}
+	if best == "" {
+		return "fastly" // nothing usable; tokenChoice will produce the error
+	}
+	return best
+}
+
 func loadTwoHopPairs(cfg *config.Config, bun *tokens.Bundle, entry string) error {
 	exit := strings.ToLower(flagExit)
 	if exit == "" {
-		return fmt.Errorf("--entry apple is two-hop and requires --exit fastly|cloudflare|akamai")
+		// Two-hop needs an egress edge + matching vendor token; Apple's own
+		// client picks one via fetchPreferredPath measurement. Auto-select the
+		// vendor with the freshest valid exit token in the bundle.
+		exit = autoExit(bun)
+		log.Printf("exit unspecified: auto-selected %q (freshest exit token)", exit)
 	}
 	switch exit {
 	case "fastly", "cloudflare", "akamai":
