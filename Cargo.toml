@@ -1,0 +1,48 @@
+[package]
+name = "relayd"
+version = "0.2.0"
+edition = "2021"
+description = "Unofficial iCloud Private Relay MASQUE client (SOCKS5 front-end)"
+license = "GPL-3.0"
+
+[[bin]]
+name = "relayd"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+tokio-rustls = "0.26"
+rustls = { version = "0.23", features = ["aws_lc_rs"] }
+rustls-pki-types = "1"
+webpki-roots = "0.26"
+h2 = "0.4"
+http = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+anyhow = "1"
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+rand = "0.8"
+httlib-hpack = "0.1.3"
+tokio-native-tls = "0.3.1"
+native-tls = "0.2.18"
+boring = "5.6.1"
+tokio-boring = "5.6.1"
+
+[[example]]
+name = "direct_tls"
+
+[[example]]
+name = "replay_h2"
+
+[[example]]
+name = "native_tls_h2"
+
+[[example]]
+name = "boring_h2"
