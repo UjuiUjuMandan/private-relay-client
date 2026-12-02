@@ -5,7 +5,9 @@ Verified live on this machine (macOS 27.2, arm64) unless noted. Primary sources:
 - Live probing: config fetch, TLS/QUIC probes, dyld shared cache strings.
 - `/System/Library/PrivateFrameworks/NetworkServiceProxy.framework` (in dyld cache) + `/usr/libexec/networkserviceproxy` strings.
 - HPI paper "Privacy Promises Unmasked" (Kiesel & Classen, MobiHoc 2025) — artifact withheld, paper has protocol detail.
-- tdrkDev/PrivateRelayFix FINDINGS.md (region gating, endpoint inventory).
+- [tdrkDev/PrivateRelayFix](https://github.com/tdrkDev/PrivateRelayFix)
+  FINDINGS.md (region gating, endpoint inventory) — its good-config defaults
+  snapshot mechanism is what kept a working config alive during this study.
 - net4people/bbs#87 + gfw.report (QUIC/TLS observations).
 - Apple "iCloud Private Relay Overview" (Dec 2021) + "Prepare your network" docs.
 

@@ -4,6 +4,11 @@ Unofficial **iCloud Private Relay** client (MASQUE) — the iPR sibling of
 [`usque`](https://github.com/Diniboy1123/usque) (Cloudflare WARP) and
 [`firefox-vpn-client`](https://github.com/UjuiUjuMandan/firefox-vpn-client) (Firefox VPN).
 
+Complements [`PrivateRelayFix`](https://github.com/tdrkDev/PrivateRelayFix),
+which fixes the Private Relay geolocation block on the *system* side — this
+project instead builds a client-side relay (no system takeover), and its token
+pipeline leans on PrivateRelayFix's defaults snapshot for config coherence.
+
 A Go CLI that tunnels TCP (and UDP-over-TCP) through Apple's Private Relay edges using
 MASQUE-style HTTP/2 CONNECT, authenticated with **bearer tokens exported from a
 subscribed Mac**. No macOS needed at runtime; any OS with a recent Go toolchain builds it.
