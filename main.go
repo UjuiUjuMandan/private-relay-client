@@ -36,6 +36,7 @@ var (
 	flagConfig  string
 	flagBundle  string
 	flagRefresh time.Duration
+	flagH3      bool
 	flagVendor  string
 	flagListen  string
 	flagGeohash string
@@ -50,6 +51,7 @@ type relayPair struct {
 	token   string // b64url token value
 	geohash string
 	pin     string // b64 raw SPKI (RFC 7250) to pin, "" = no pin
+	h3      bool   // dial over QUIC/h3 (h2 fallback inside Dial)
 }
 
 // tlsConfigForPin returns a TLS config that accepts RFC 7250 raw public keys
@@ -258,7 +260,7 @@ func loadPairs() error {
 		if srv.PinTLS != nil && srv.PinTLS.SPKIB64 != "" {
 			pin = srv.PinTLS.SPKIB64
 		}
-		ps = append(ps, relayPair{host: host, scheme: scheme, token: blob.B64, geohash: flagGeohash, pin: pin})
+		ps = append(ps, relayPair{host: host, scheme: scheme, token: blob.B64, geohash: flagGeohash, pin: pin, h3: flagH3})
 	}
 	defaultPool.set(ps)
 	log.Printf("pool: %d edge(s) for vendor %s; token keyID %.8x exp %s (scheme %s)",
@@ -267,7 +269,7 @@ func loadPairs() error {
 }
 
 // dialOrigin tunnels origin ("host:port") through the relay, failing over pairs.
-func dialOrigin(ctx context.Context, origin string) (*masque.Stream, error) {
+func dialOrigin(ctx context.Context, origin string) (net.Conn, error) {
 	ps := defaultPool.get()
 	if len(ps) == 0 {
 		return nil, fmt.Errorf("empty relay pool")
@@ -279,6 +281,7 @@ func dialOrigin(ctx context.Context, origin string) (*masque.Stream, error) {
 			Scheme:    p.scheme,
 			TokenB64:  p.token,
 			Geohash:   p.geohash,
+			H3:        p.h3,
 			TLSConfig: tlsConfigForPin(p.pin),
 		}
 		st, err := masque.Dial(ctx, o, origin)
@@ -374,18 +377,18 @@ func (h *masqueHandler) UDPHandle(s *socks5.Server, addr *net.UDPAddr, d *socks5
 // udpExchanges caches per-client UDP tunnels.
 type udpStore struct {
 	mu sync.Mutex
-	m  map[string]*masque.Stream
+	m  map[string]net.Conn
 }
 
-func newUDPStore() *udpStore { return &udpStore{m: map[string]*masque.Stream{}} }
+func newUDPStore() *udpStore { return &udpStore{m: map[string]net.Conn{}} }
 
-func (u *udpStore) get(k string) (*masque.Stream, bool) {
+func (u *udpStore) get(k string) (net.Conn, bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	v, ok := u.m[k]
 	return v, ok
 }
-func (u *udpStore) set(k string, v *masque.Stream) {
+func (u *udpStore) set(k string, v net.Conn) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.m[k] = v
@@ -408,6 +411,7 @@ func init() {
 	p.BoolVarP(&flagVerbose, "verbose", "v", false, "verbose logs")
 	socksCmd.Flags().StringVarP(&flagListen, "listen", "l", "127.0.0.1:1080", "SOCKS5 listen address")
 	socksCmd.Flags().DurationVar(&flagRefresh, "refresh", 6*time.Hour, "re-read the token stores from the unified log and hot-swap the pool (0 = off)")
+
 }
 
 var rootCmd = &cobra.Command{
@@ -527,6 +531,7 @@ func min(a, b int) int {
 }
 
 func main() {
+	rootCmd.PersistentFlags().BoolVar(&flagH3, "h3", false, "dial the relay over QUIC/h3 (h2 fallback on failure)")
 	rootCmd.AddCommand(socksCmd, tokensCmd, testCmd)
 	if err := rootCmd.Execute(); err != nil {
 		log.Fatal(err)

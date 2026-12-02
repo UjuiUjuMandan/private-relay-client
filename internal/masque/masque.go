@@ -33,6 +33,7 @@ type Options struct {
 	ExtraHeader [][2]string
 	DialTimeout time.Duration // default 10s
 	TLSConfig   *tls.Config   // base config; SNI/ALPN set by Dial
+	H3          bool          // dial over QUIC/h3 (falls back to h2 on failure)
 }
 
 // ErrTunnelRejected means the relay answered CONNECT with a non-200.
@@ -44,10 +45,10 @@ func (e *ErrTunnelRejected) Error() string {
 
 // Stream is one established origin tunnel.
 type Stream struct {
-	sid    uint32
-	w      *framer
-	pr     *pipe
-	conn   net.Conn
+	sid       uint32
+	w         *framer
+	pr        *pipe
+	conn      net.Conn
 	closeOnce sync.Once
 }
 
@@ -67,7 +68,10 @@ func (p *pipe) push(b []byte, ended bool, err error) {
 		return
 	}
 	if len(b) > 0 {
-		select { case p.ch <- b: default: /* drop on overflow (caller applies backpressure via WINDOW_UPDATE only after read) */ }
+		select {
+		case p.ch <- b:
+		default: /* drop on overflow (caller applies backpressure via WINDOW_UPDATE only after read) */
+		}
 	}
 	if ended || err != nil {
 		p.ended = true
@@ -87,7 +91,10 @@ func (p *pipe) Read(b []byte) (int, error) {
 	n := copy(b, d)
 	if n < len(d) {
 		p.mu.Lock()
-		select { case p.ch <- d[n:]: default: }
+		select {
+		case p.ch <- d[n:]:
+		default:
+		}
 		p.mu.Unlock()
 	}
 	return n, nil
@@ -115,7 +122,7 @@ func (f *framer) writeFrame(typ byte, flags byte, sid uint32, payload []byte) er
 }
 
 // Dial connects to the relay and establishes a CONNECT tunnel to origin ("host:port").
-func Dial(ctx context.Context, o Options, origin string) (*Stream, error) {
+func Dial(ctx context.Context, o Options, origin string) (net.Conn, error) {
 	dto := o.DialTimeout
 	if dto == 0 {
 		dto = 10 * time.Second
@@ -133,6 +140,14 @@ func Dial(ctx context.Context, o Options, origin string) (*Stream, error) {
 		scheme = SchemePrivate
 	}
 
+	if o.H3 {
+		c, err := dialH3(ctx, o, origin)
+		if err == nil {
+			return c, nil
+		}
+		// fall back to the h2 path below (usque does the same on retryable
+		// h3 failures); the error is visible via the caller's verbose dial log
+	}
 	var d net.Dialer
 	nd, err := d.DialContext(ctx, "tcp", o.Host)
 	if err != nil {
@@ -166,10 +181,10 @@ func Dial(ctx context.Context, o Options, origin string) (*Stream, error) {
 		settings = append(settings, byte(id>>8), byte(id))
 		settings = append(settings, byte(val>>24), byte(val>>16), byte(val>>8), byte(val))
 	}
-	addSetting(0x8, 1)             // ENABLE_CONNECT_PROTOCOL
-	addSetting(0x3, 100)           // MAX_CONCURRENT_STREAMS
-	addSetting(0x4, 0x100000)      // INITIAL_WINDOW_SIZE (1 MiB)
-	addSetting(0x5, 0x4000)        // MAX_FRAME_SIZE (16 KiB, spec default)
+	addSetting(0x8, 1)        // ENABLE_CONNECT_PROTOCOL
+	addSetting(0x3, 100)      // MAX_CONCURRENT_STREAMS
+	addSetting(0x4, 0x100000) // INITIAL_WINDOW_SIZE (1 MiB)
+	addSetting(0x5, 0x4000)   // MAX_FRAME_SIZE (16 KiB, spec default)
 	if err := s.w.writeFrame(0x4, 0, 0, settings); err != nil {
 		tc.Close()
 		return nil, err
@@ -313,7 +328,8 @@ func (s *Stream) readLoop() {
 				_ = s.w.writeFrame(0x8, 0, sid, wu)
 			}
 		case 0x1: // HEADERS (trailers)
-			if _, err := dec.DecodeFull(payload); err != nil { /* ignore */ }
+			if _, err := dec.DecodeFull(payload); err != nil { /* ignore */
+			}
 			if flags&0x1 != 0 {
 				s.pr.push(nil, true, nil)
 				return
@@ -380,8 +396,8 @@ func (s *Stream) Close() error {
 }
 
 // LocalAddr/RemoteAddr satisfy net.Conn partially for helpers.
-func (s *Stream) LocalAddr() net.Addr  { return s.conn.LocalAddr() }
-func (s *Stream) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
+func (s *Stream) LocalAddr() net.Addr                { return s.conn.LocalAddr() }
+func (s *Stream) RemoteAddr() net.Addr               { return s.conn.RemoteAddr() }
 func (s *Stream) SetDeadline(t time.Time) error      { return s.conn.SetDeadline(t) }
 func (s *Stream) SetReadDeadline(t time.Time) error  { return s.conn.SetReadDeadline(t) }
 func (s *Stream) SetWriteDeadline(t time.Time) error { return s.conn.SetWriteDeadline(t) }

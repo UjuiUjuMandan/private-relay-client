@@ -7,12 +7,12 @@ import (
 	"io"
 	"time"
 
-	"github.com/UjuiUjuMandan/private-relay-client/internal/masque"
+	"net"
 )
 
 // probeTLS drives a real TLS 1.3 handshake through an established masque.Stream
 // and fetches one HTTP resource — the same end-to-end check as RESEARCH.md §10.
-func probeTLS(st *masque.Stream, origin string) error {
+func probeTLS(st net.Conn, origin string) error {
 	host := origin
 	if i := len(host) - 1; i > 0 {
 		for j := len(host) - 1; j >= 0; j-- {
