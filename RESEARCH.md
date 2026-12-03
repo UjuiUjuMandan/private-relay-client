@@ -1063,3 +1063,12 @@ hello styles) have been refused since ~11:32 (settings/rollout on the
 edge); the same cells answered 200 earlier today (a641e1d5 SJC 10:28,
 a6423eac SEA 11:31). Akamai h3 CONNECT = 400 always. Passive evidence
 only — CDN isolation (router firewall) deferred to the weekend.
+
+**Akamai follow-up (19:55):** still refused on every stack (Rust h2 direct,
+Rust chained, Go; all resolved IPs pinned; h2 = silent TCP close after
+SETTINGS/WINDOW_UPDATE ack, h3 = CONNECT 400). Earlier windows today
+answered 200 (a641e1d5 SJC 10:28, a6423eac SEA 11:31) with the SAME code
+and token keyID — pure edge-side state. Retry when the edge heals (the
+Go client is the canary: when `--entry Akamai` answers again, the Rust
+cells will too, byte-for-byte the same flow). Passive evidence only; CDN
+isolation on the router (nft) is the next lever, this weekend.
