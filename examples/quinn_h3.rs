@@ -81,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
 
     let egress = std::env::var("EXIT_EDGE").unwrap_or_else(|_| "us-pst.exp.fastly-masque.net:2495".into());
     let mut builder = http::Request::builder()
-        .method("CONNECT")
+        .method(http::Method::from_bytes(std::env::var("METHOD").unwrap_or_else(|_| "CONNECT".into()).as_bytes()).unwrap())
 
         .uri(format!("https://{egress}"))
         .header("priority", std::env::var("PRIO").unwrap_or_else(|_| "i".into()))

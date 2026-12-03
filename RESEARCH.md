@@ -1084,3 +1084,12 @@ currently accept, not failing on transport. Same code + Akamai token
 answered 200+flight twice earlier today. Waiting on the edge to heal (Go
 canary) — or the weekend router isolation to see native traffic for the
 exact current header shape.
+
+**Akamai h3 400 root shape (20:30):** the gh-g h3 request path rejects **any**
+request — plain `GET` (no token) → 400 with zero headers, same as CONNECT —
+while an identical GET on cp4 answers 403 (expected auth stage). A 400 with
+an empty header block on a request that CF's h3 stack accepts byte-for-byte
+is an edge-side h3 request-path gate/defect, not an encoding issue (control
++ SETTINGS alone idle fine; manual QPACK encoder/decoder streams added
+nothing). Akamai h2's silent close and h3's 400 both appeared at the same
+~11:32 boundary — one edge state, two transports.
