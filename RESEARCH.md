@@ -932,3 +932,18 @@ Also: hello mimicry is gated behind `RUSTLS_GO_HELLO` (set only for edge
 dials) so inner TLS to real origins uses the vanilla rustls hello;
 `TUNNEL_DUMP` hex-logs the tunnel byte streams; `FLIGHT_DUMP` dumps the
 plaintext h2 flight from the vendored rustls Writer.
+
+## 16. SOCKS5 GREETING BUG (Dec 3)
+
+**The `relayd socks` "hang" was a protocol bug, not a runtime/tokio issue.**
+`handle_client` read the VER byte then sized the methods buffer as
+`vec![0u8; n[0]]` — using VER (0x05) as the method COUNT instead of reading
+the next byte (NMETHODS). Every RFC-1928 client sends `05 01 00` (one
+method), so the server waited for 5 method bytes that never arrived: the
+greeting reply was never sent, and clients (curl/nc/python) timed out.
+Diagnosed by bisecting a minimal accept/echo example against the verbatim
+`handle_client` clone inside the same crate (all deps + vendored rustls
+ruled out — the delta was the greeting parse only). Fixed: read NMETHODS
+byte, then `vec![0u8; nm[0]]`. Verified: greeting reply `05 00`, curl
+`--socks5-hostname` through the tunnel → HTTP 200 on example.com and
+google.com (Fastly entry, real content, ~1.4-1.9 s).

@@ -90,7 +90,10 @@ async fn handle_client(mut c: TcpStream, h: Handler) -> Result<()> {
     // greeting
     let mut n = [0u8; 1];
     c.read_exact(&mut n).await?;
-    let mut methods = vec![0u8; n[0] as usize];
+    // RFC 1928: next byte is NMETHODS, then that many method bytes.
+    let mut nm = [0u8; 1];
+    c.read_exact(&mut nm).await?;
+    let mut methods = vec![0u8; nm[0] as usize];
     if !methods.is_empty() {
         c.read_exact(&mut methods).await?;
     }
