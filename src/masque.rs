@@ -34,6 +34,9 @@ pub struct Options {
     /// Dial the edge over QUIC/h3 (quinn + h3 crate) instead of TCP/h2.
     /// Initial DCID is 8 bytes — some edges drop 20-byte ones (§19).
     pub quic: bool,
+    /// Authority for the CONNECT request. Apple ingress chains to the exit
+    /// edge (CONNECT uri = egress edge, §18); CDN entries CONNECT the origin.
+    pub connect_target: Option<String>,
 }
 
 impl Options {
@@ -239,6 +242,9 @@ impl AsyncWrite for Tunnel {
 
 /// Dial the relay edge and open one CONNECT tunnel to `origin`.
 pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
+    if o.quic {
+        return dial_quic(o, origin).await;
+    }
     let sni = o.sni();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut cfg = if o.rpk {
@@ -678,6 +684,400 @@ struct Flow {
     send_wake: tokio::sync::Notify,
 }
 
+/// Run the h2 CONNECT machinery over an established TLS stream (generic over
+/// the underlying stream so it can be used for chained tunnels).
+/// Run the h2 CONNECT machinery over an established TLS stream (generic over
+/// the underlying stream so it can be used for chained tunnels).
+pub async fn h2_dial_over<S>(
+    mut tls: tokio_rustls::client::TlsStream<S>,
+    o: &Options,
+    origin: &str,
+) -> Result<Tunnel>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    // client preface + SETTINGS (enable connect protocol, 1 MiB windows)
+    let mut settings = Vec::with_capacity(36);
+    add_setting(&mut settings, 0x8, 1); // ENABLE_CONNECT_PROTOCOL
+    add_setting(&mut settings, 0x3, 100); // MAX_CONCURRENT_STREAMS
+    add_setting(&mut settings, 0x4, 0x100000); // INITIAL_WINDOW_SIZE
+    add_setting(&mut settings, 0x5, 0x4000); // MAX_FRAME_SIZE
+    let mut out = CLIENT_PREFACE.to_vec();
+    out.extend_from_slice(&frame_bytes(TYPE_SETTINGS, 0, 0, &settings));
+    // connection-level WINDOW_UPDATE (+1 MiB - 65535)
+    out.extend_from_slice(&frame_bytes(
+        TYPE_WINDOW_UPDATE,
+        0,
+        0,
+        &(0x100000u32 - 65535).to_be_bytes(),
+    ));
+    let mut head = out.clone();
+    // HEADERS on stream 1
+    let mut fields = vec![
+        h(":method", "CONNECT"),
+        h(":authority", origin),
+        h("priority", "i"),
+        h(
+            "proxy-authorization",
+            &format!("{} token={}", o.scheme, o.token_b64),
+        ),
+    ];
+    if let (Some(s2), Some(t2)) = (&o.scheme2, &o.token2_b64) {
+        fields.push(h("proxy-authorization", &format!("{s2} token={t2}")));
+    }
+    if let Some(g) = &o.geohash {
+        fields.push(h("sec-ch-geohash", &format!("\"{g}\"")));
+    }
+    if let Some(l) = &o.listener_id {
+        fields.push(h("listener-association", l));
+    }
+    // RFC 7541 literal-never-indexed (0x8), huffman on the value (0x2) and
+    // name (0x1) — HPACK-compliant, matches the Go client's hpack output.
+    let mut enc = httlib_hpack::Encoder::default();
+    let mut hdr_block = Vec::new();
+    for (name, value) in &fields {
+        enc.encode(
+            (
+                name.clone(),
+                value.clone(),
+                httlib_hpack::Encoder::BEST_FORMAT,
+            ),
+            &mut hdr_block,
+        )
+        .map_err(|e| anyhow!("hpack encode: {e:?}"))?;
+    }
+    log::debug!(
+        "hpack block ({}B): {}",
+        hdr_block.len(),
+        hex::encode(&hdr_block)
+    );
+    out.extend_from_slice(&frame_bytes(TYPE_HEADERS, 0x4, 1, &hdr_block)); // END_HEADERS
+                                                                           // send the connection preface/settings and the HEADERS as separate TLS
+                                                                           // records (the Go client writes them as separate Write calls; Akamai's
+                                                                           // edge mis-parses a single coalesced record)
+                                                                           // four separate TLS records mirroring Go's per-Write record boundaries:
+                                                                           // [preface 24][settings 33][winupd 13][headers]
+    let mut rest = head.clone();
+    let rec_preface: Vec<u8> = rest.drain(..24).collect();
+    let rec_settings: Vec<u8> = rest.drain(..33).collect();
+    let rec_winupd: Vec<u8> = rest.drain(..13).collect();
+    let rec_chain = frame_bytes(TYPE_HEADERS, 0x4, 1, &hdr_block);
+    for r in [&rec_preface, &rec_settings, &rec_winupd, &rec_chain] {
+        tls.write_all(r).await?;
+        tls.flush().await?;
+    }
+    log::debug!(
+        "h2 preface+headers sent ({} + {} bytes)",
+        head.len(),
+        hdr_block.len()
+    );
+
+    // read the response HEADERS
+    let status;
+    let mut got: Vec<Header> = Vec::new();
+    loop {
+        let mut f =
+            match tokio::time::timeout(std::time::Duration::from_secs(10), read_frame(&mut tls))
+                .await
+            {
+                Ok(r) => r?,
+                Err(_) => bail!("timeout reading h2 response from {}", o.host),
+            };
+        log::debug!(
+            "h2 frame type={} flags={:x} stream={} len={}",
+            f.typ,
+            f.flags,
+            f.stream,
+            f.payload.len()
+        );
+        match f.typ {
+            TYPE_HEADERS => {
+                log::debug!(
+                    "got HEADERS frame stream={} flags={:x} len={}",
+                    f.stream,
+                    f.flags,
+                    f.payload.len()
+                );
+                if f.stream != 1 {
+                    continue;
+                }
+                let mut dec = httlib_hpack::Decoder::default();
+                let mut decoded: Vec<(Vec<u8>, Vec<u8>, u8)> = Vec::new();
+                log::debug!("HEADERS raw payload: {}", hex::encode(&f.payload));
+                match dec.decode_exact(&mut f.payload, &mut decoded) {
+                    Ok(n) => log::debug!("decoded {n} headers"),
+                    Err(e) => log::debug!("hpack decode failed: {e:?}"),
+                }
+                log::debug!("decoded list: {} entries", decoded.len());
+                if got.is_empty() {
+                    // minimal fallback: indexed :status (static idx 8 = 200,
+                    // 9 = 204, 10 = 206, 11 = 304, 12 = 400, 13 = 404, 14 = 500)
+                    if let Some(&first) = f.payload.first() {
+                        if first & 0x80 != 0 {
+                            let idx = (first & 0x7f) as usize;
+                            let statuses =
+                                [8, 200, 9, 204, 10, 206, 11, 304, 12, 400, 13, 404, 14, 500];
+                            if let Some(pos) =
+                                (0..statuses.len()).step_by(2).find(|i| statuses[*i] == idx)
+                            {
+                                got.push((
+                                    b":status".to_vec(),
+                                    statuses[pos + 1].to_string().into_bytes(),
+                                ));
+                                log::debug!("fallback :status {}", statuses[pos + 1]);
+                            }
+                        }
+                    }
+                }
+                status = got
+                    .iter()
+                    .find(|(k, _)| k == b":status")
+                    .map(|(_, v)| String::from_utf8_lossy(v).to_string())
+                    .unwrap_or_default();
+                break;
+            }
+            TYPE_SETTINGS => {
+                // ack if END_SETTINGS not set
+                if f.flags & 0x1 == 0 {
+                    let _ = tls
+                        .write_all(&frame_bytes(TYPE_SETTINGS, 0x1, 0, &[]))
+                        .await;
+                }
+            }
+            TYPE_PING => {
+                let _ = tls
+                    .write_all(&frame_bytes(TYPE_PING, 0x1, 0, &f.payload))
+                    .await;
+            }
+            TYPE_GOAWAY => bail!("goaway from {}: {:?}", o.host, f.payload),
+            _ => {}
+        }
+    }
+    if !status.starts_with('2') {
+        bail!("relay rejected CONNECT: :status {status}");
+    }
+
+    // data plane channels
+    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (out_tx, mut out_rx) = mpsc::channel::<ToWriter>(64);
+
+    // data plane: split the TLS stream; shared send-window state
+    let (mut tls_r, tls_w) = tokio::io::split(tls);
+    let tls_w = Arc::new(tokio::sync::Mutex::new(tls_w));
+    let shared = Arc::new(Flow {
+        send: std::sync::Mutex::new(SendWin {
+            conn: 65535,
+            stream: 65535,
+            closed: false,
+        }),
+        send_wake: tokio::sync::Notify::new(),
+    });
+
+    // reader task: parse frames, feed data, send control frames (ack/ping/
+    // window updates) through the shared write half
+    {
+        let w = tls_w.clone();
+        let shared = shared.clone();
+        let in_tx = in_tx.clone();
+        tokio::spawn(async move {
+            let mut recv_conn: i64 = 65535;
+            let mut recv_stream: i64 = 65535;
+            loop {
+                let f = match read_frame(&mut tls_r).await {
+                    Ok(f) => f,
+                    Err(_) => break,
+                };
+                log::debug!(
+                    "reader: frame type={} flags={:x} sid={} len={}",
+                    f.typ,
+                    f.flags,
+                    f.stream,
+                    f.payload.len()
+                );
+                match f.typ {
+                    TYPE_DATA => {
+                        if std::env::var("TUNNEL_DUMP").is_ok() {
+                            log::debug!(
+                                "tunnel RX {}B: {}",
+                                f.payload.len(),
+                                hex::encode(&f.payload[..f.payload.len().min(64)])
+                            );
+                        }
+                        let inc = f.payload.len() as i64;
+                        recv_conn -= inc;
+                        recv_stream -= inc;
+                        if recv_conn < 0x8000 {
+                            let inc = 0x100000u32 - 65535;
+                            let mut w = w.lock().await;
+                            let _ = w
+                                .write_all(&frame_bytes(
+                                    TYPE_WINDOW_UPDATE,
+                                    0,
+                                    0,
+                                    &inc.to_be_bytes(),
+                                ))
+                                .await;
+                            let _ = w.flush().await;
+                            recv_conn += inc as i64;
+                        }
+                        if recv_stream < 0x8000 {
+                            let inc = 0x100000u32 - 65535;
+                            let mut w = w.lock().await;
+                            let _ = w
+                                .write_all(&frame_bytes(
+                                    TYPE_WINDOW_UPDATE,
+                                    0,
+                                    1,
+                                    &inc.to_be_bytes(),
+                                ))
+                                .await;
+                            let _ = w.flush().await;
+                            recv_stream += inc as i64;
+                        }
+                        if in_tx.send(f.payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    TYPE_HEADERS => {
+                        if f.flags & 0x1 != 0 {
+                            break; // END_STREAM: tunnel half-closed
+                        }
+                    }
+                    TYPE_SETTINGS => {
+                        if f.flags & 0x1 == 0 {
+                            let mut w = w.lock().await;
+                            let _ = w.write_all(&frame_bytes(TYPE_SETTINGS, 0x1, 0, &[])).await;
+                            let _ = w.flush().await;
+                            // INITIAL_WINDOW_SIZE (0x4) adjusts our send window
+                            let mut b = &f.payload[..];
+                            while b.len() >= 6 {
+                                let id = ((b[0] as u16) << 8) | b[1] as u16;
+                                let val = u32::from_be_bytes([b[2], b[3], b[4], b[5]]);
+                                if id == 0x4 {
+                                    let mut s = shared.send.lock().unwrap();
+                                    s.stream += val as i64 - 65535;
+                                    shared.send_wake.notify_waiters();
+                                }
+                                b = &b[6..];
+                            }
+                        }
+                    }
+                    TYPE_PING => {
+                        let mut w = w.lock().await;
+                        let _ = w
+                            .write_all(&frame_bytes(TYPE_PING, 0x1, 0, &f.payload))
+                            .await;
+                        let _ = w.flush().await;
+                    }
+                    TYPE_WINDOW_UPDATE => {
+                        if f.payload.len() >= 4 {
+                            let inc = u32::from_be_bytes([
+                                f.payload[0],
+                                f.payload[1],
+                                f.payload[2],
+                                f.payload[3],
+                            ]) as i64;
+                            let mut s = shared.send.lock().unwrap();
+                            if f.stream == 0 {
+                                s.conn += inc;
+                            } else {
+                                s.stream += inc;
+                            }
+                            shared.send_wake.notify_waiters();
+                        }
+                    }
+                    TYPE_GOAWAY | TYPE_RST_STREAM => break,
+                    _ => {}
+                }
+            }
+            {
+                let mut s = shared.send.lock().unwrap();
+                s.closed = true;
+            }
+            shared.send_wake.notify_waiters();
+            drop(in_tx);
+        });
+    }
+    drop(in_tx);
+
+    // writer task: pump outgoing bytes as DATA frames, respecting flow control
+    tokio::spawn(async move {
+        let w = tls_w; // Arc<Mutex<WriteHalf>>
+        let mut open = true;
+        while let Some(msg) = out_rx.recv().await {
+            match msg {
+                ToWriter::Data(data, end) => {
+                    if std::env::var("TUNNEL_DUMP").is_ok() {
+                        log::debug!(
+                            "tunnel TX {}B: {}",
+                            data.len(),
+                            hex::encode(&data[..data.len().min(64)])
+                        );
+                    }
+                    let mut off = 0usize;
+                    while off < data.len() {
+                        let cap = {
+                            let s = shared.send.lock().unwrap();
+                            if s.closed {
+                                break;
+                            }
+                            (s.conn.min(s.stream).max(0) as usize).min(0x4000)
+                        };
+                        if cap == 0 {
+                            let _ = shared.send_wake.notified().await;
+                            continue;
+                        }
+                        let n = (data.len() - off).min(cap);
+                        let chunk = &data[off..off + n];
+                        let mut w = w.lock().await;
+                        if w.write_all(&frame_bytes(TYPE_DATA, 0, 1, chunk))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        if w.flush().await.is_err() {
+                            return;
+                        }
+                        drop(w);
+                        {
+                            let mut s = shared.send.lock().unwrap();
+                            s.conn -= n as i64;
+                            s.stream -= n as i64;
+                        }
+                        off += n;
+                    }
+                    if end {
+                        let mut w = w.lock().await;
+                        let _ = w.write_all(&frame_bytes(TYPE_DATA, 0x1, 1, &[])).await;
+                        let _ = w.flush().await;
+                        drop(w);
+                        open = false;
+                    }
+                }
+                ToWriter::Close => {
+                    if open {
+                        let mut w = w.lock().await;
+                        let _ = w.write_all(&frame_bytes(TYPE_DATA, 0x1, 1, &[])).await;
+                        let _ = w.flush().await;
+                        drop(w);
+                    }
+                    break;
+                }
+            }
+        }
+        let _ = w.lock().await.shutdown().await;
+    });
+
+    let tunnel = Tunnel {
+        recv: in_rx,
+        to_writer: Some(out_tx),
+        done: Arc::new(tokio::sync::Notify::new()),
+        pending: Vec::new(),
+    };
+    Ok(tunnel)
+}
+
 fn add_setting(out: &mut Vec<u8>, id: u16, val: u32) {
     out.push((id >> 8) as u8);
     out.push(id as u8);
@@ -716,4 +1116,217 @@ pub async fn probe_inner_tls(tunnel: &mut Tunnel, origin: &str) -> Result<String
         }
     }
     Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+/// Dial the edge over QUIC/h3 and open one CONNECT tunnel to `origin`.
+/// Mirrors the proven two-hop probe (examples/quinn_h3.rs): quinn +
+/// vendored-rustls RPK verifier, 8-byte Initial DCID, h3 crate for the
+/// request stream. Tunnel data flows on the bidirectional stream body.
+pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
+    use quinn::crypto::rustls::QuicClientConfig;
+
+    let sni = o.sni();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls = crate::tls::rpk_config(o.tls_pin.clone(), provider.clone())?;
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    use quinn_proto::ConnectionIdGenerator as _;
+    let mut qcfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    qcfg.initial_dst_cid_provider(Arc::new(|| {
+        let mut g = quinn_proto::RandomConnectionIdGenerator::new(8);
+        g.generate_cid()
+    }));
+
+    // resolve the edge (mask-style names resolve to fake-IPs; dial real IPs)
+    let mut addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host(&o.host).await?.collect();
+    if addrs.iter().all(|a| a.ip().to_string().starts_with("6.0.")) {
+        // phantomsocks fake-IP; resolve via Alibaba DoH (real answer, no NX wrinkle)
+        let host = host_of(&o.host);
+        let url = format!("https://223.5.5.5/resolve?name={host}&type=A");
+        if let Ok(body) = reqwest_no_tls_json(&url).await {
+            if let Some(answers) = body.get("Answer").and_then(|v| v.as_array()) {
+                for a in answers {
+                    if let Some(ip) = a.get("data").and_then(|v| v.as_str()) {
+                        if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
+                            let port = o.host.rsplit_once(':').map(|x| x.1).and_then(|p| p.parse::<u16>().ok()).unwrap_or(443);
+                            addrs.push(std::net::SocketAddr::new(std::net::IpAddr::V4(v4), port));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut last = None;
+    let mut conn = None;
+    for addr in addrs.iter().take(4) {
+        let ip = addr.ip();
+        let fake = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_private() || v4.to_string().starts_with("6.0."),
+            _ => false,
+        };
+        if fake {
+            continue; // fake-IP ranges (phantomsocks tproxy)
+        }
+        let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
+        endpoint.set_default_client_config(qcfg.clone());
+        match endpoint.connect(*addr, &sni) {
+            Ok(c) => match tokio::time::timeout(std::time::Duration::from_secs(15), c).await {
+                Ok(Ok(connected)) => {
+                    conn = Some(connected);
+                    break;
+                }
+                Ok(Err(e)) => last = Some(anyhow::anyhow!("quic {addr}: {e}")),
+                Err(_) => last = Some(anyhow::anyhow!("quic {addr}: timeout")),
+            },
+            Err(e) => last = Some(anyhow::anyhow!("quic {addr}: {e}")),
+        }
+    }
+    let conn = conn.ok_or_else(|| last.unwrap_or_else(|| anyhow::anyhow!("no edge addr")))?;
+    log::debug!("quic connected to {} ({})", o.host, sni);
+
+    let h3_conn = h3_quinn::Connection::new(conn);
+    let (mut driver, mut tx) = h3::client::new(h3_conn).await?;
+    tokio::spawn(async move {
+        let e = driver.wait_idle().await;
+        log::debug!("h3 driver: {e:?}");
+    });
+
+    let target = o.connect_target.clone().unwrap_or_else(|| {
+        // Akamai gh-g 400s CONNECT authorities that carry a port; strip it.
+        if o.host.contains("akaquill") || o.host.contains("akadns") {
+            origin.rsplit_once(':').map(|x| x.0.to_string()).unwrap_or_else(|| origin.to_string())
+        } else {
+            origin.to_string()
+        }
+    });
+    let mut req = http::Request::builder()
+        .method("CONNECT")
+        .uri(format!("https://{target}"))
+        .header("priority", "i")
+        .header(
+            "proxy-authorization",
+            format!("{} token={}", o.scheme, o.token_b64),
+        );
+    if let (Some(s2), Some(t2)) = (&o.scheme2, &o.token2_b64) {
+        req = req.header(
+            "proxy-authorization",
+            format!("{s2} token={t2}"),
+        );
+    }
+    if let Some(g) = &o.geohash {
+        req = req.header("sec-ch-geohash", format!("\"{g}\""));
+    }
+    let req = req.body(()).context("h3 request")?;
+    let mut stream = tx.send_request(req).await?;
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        stream.recv_response(),
+    )
+    .await
+    .with_context(|| format!("h3 CONNECT response from {}", o.host))?
+    .context("h3 CONNECT response")?;
+    let status = resp.status().as_u16();
+    log::debug!("h3 CONNECT status {status} from {}", o.host);
+    if !(200..300).contains(&status) {
+        for (k, v) in resp.headers() {
+            log::info!("  hdr {}: {:?}", k, String::from_utf8_lossy(v.as_bytes()));
+        }
+        // drain the response body for the error page (400s here carry text)
+        let mut msg = Vec::new();
+        for _ in 0..4 {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), stream.recv_data()).await {
+                Ok(Ok(Some(mut chunk))) => {
+                    use bytes::Buf as _;
+                    let n = chunk.remaining();
+                    use bytes::buf::BufMut as _;
+                    let mut tmp = bytes::BytesMut::zeroed(n);
+                    chunk.copy_to_slice(&mut tmp);
+                    msg.extend_from_slice(&tmp);
+                }
+                _ => break,
+            }
+        }
+        if !msg.is_empty() {
+            log::info!("  body: {}", String::from_utf8_lossy(&msg[..msg.len().min(300)]));
+        }
+        bail!("relay rejected CONNECT: :status {status}");
+    }
+    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (out_tx, mut out_rx) = mpsc::channel::<ToWriter>(64);
+    let done = Arc::new(tokio::sync::Notify::new());
+    let done2 = done.clone();
+    let (mut send_half, mut recv_half) = stream.split();
+
+    tokio::spawn(async move {
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(120), recv_half.recv_data()).await {
+                Ok(Ok(Some(mut chunk))) => {
+                    use bytes::Buf as _;
+                    let mut tmp = Vec::with_capacity(chunk.remaining());
+                    tmp.extend_from_slice(chunk.copy_to_bytes(chunk.remaining()).as_ref());
+                    if in_tx.send(tmp).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Ok(None)) => {
+                    let _ = in_tx.send(Vec::new()).await;
+                    done2.notify_one();
+                    break;
+                }
+                Ok(Err(e)) => {
+                    log::debug!("h3 tunnel read err: {e:?}");
+                    let _ = in_tx.send(Vec::new()).await;
+                    done2.notify_one();
+                    break;
+                }
+                Err(_) => { /* idle timeout — keep waiting */ }
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let mut tx = tx; // keep the h3 connection alive for this tunnel
+        while let Some(m) = out_rx.recv().await {
+            match m {
+                ToWriter::Data(d, _end) => {
+                    if send_half.send_data(bytes::Bytes::from(d)).await.is_err() {
+                        break;
+                    }
+                }
+                ToWriter::Close => {
+                    let _ = send_half.finish().await;
+                    break;
+                }
+            }
+        }
+        let _ = tx; // silence unused in short paths
+    });
+
+    Ok(Tunnel {
+        recv: in_rx,
+        to_writer: Some(out_tx),
+        done,
+        pending: Vec::new(),
+    })
+}
+
+/// Plain-JSON DNS-over-HTTPS via a resolver that isn't fake-IP-mapped.
+async fn reqwest_no_tls_json(url: &str) -> Result<serde_json::Value> {
+    let out = std::process::Command::new("curl")
+        .args(["-s", "--max-time", "6", url])
+        .output()
+        .context("doh curl")?;
+    if !out.status.success() {
+        bail!("doh curl failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    serde_json::from_slice(&out.stdout).context("doh json")
+}
+
+/// Chained dial: h3/QUIC CONNECT to the ingress (target = exit edge); the
+/// ingress answers 200 + next-hop and the bidirectional stream is then the
+/// egress-side pipe (probe-verified, §18/§19: the origin's TLS flight comes
+/// back over it). The exit token rides the ingress CONNECT as scheme2.
+pub async fn dial_chained(o: &Options, origin: &str) -> Result<Tunnel> {
+    let _ = origin;
+    dial_quic(o, origin).await
 }
