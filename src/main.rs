@@ -194,6 +194,8 @@ fn build_pool(
             scheme: scheme_for(blob).to_string(),
             token_b64: blob.b64.clone(),
             geohash: (!geohash.is_empty()).then(|| geohash.to_string()),
+            // Cloudflare cp* edges only complete RFC 7250 RPK handshakes
+            rpk: vendor.eq_ignore_ascii_case("CloudFlare"),
             tls_pin: config::pin_spki(srv).ok().flatten(),
             ..Default::default()
         });

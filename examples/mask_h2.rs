@@ -13,7 +13,7 @@ fn frame_bytes(typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..4]);
     out.push(typ);
     out.push(flags);
-    out.extend_from_slice(&sid.to_be_bytes()[1..4]);
+    out.extend_from_slice(&sid.to_be_bytes());
     out.extend_from_slice(payload);
     out
 }
@@ -31,7 +31,7 @@ async fn read_frame(
     Ok((
         hdr[3],
         hdr[4],
-        u32::from_be_bytes([0, hdr[5], hdr[6], hdr[7]]),
+        u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]),
         payload,
     ))
 }
@@ -250,13 +250,14 @@ async fn main() -> Result<()> {
                             String::from_utf8_lossy(v)
                         );
                     }
-                    if sid == 1 {
+                    {
                         if let Some((_, v, _)) = got.iter().find(|(k, _, _)| k == b":status") {
                             chain_status = String::from_utf8_lossy(v).to_string();
+                            println!("  STATUS {chain_status}");
                         }
                     }
                 }
-                if sid == 1 && flags & 0x1 != 0 {
+                if sid == 1 && chain_status.starts_with('2') || sid == 1 && flags & 0x1 != 0 {
                     break;
                 }
             }

@@ -323,18 +323,27 @@ https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof"
         /// you should call [`Connection::write_tls`] which will output the
         /// corresponding TLS records.
         ///
+        /// FLIGHT_DUMP: plaintext bytes are appended to the file for
+        /// byte-diffing against another stack.
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if std::env::var("FLIGHT_DUMP").is_ok() && !buf.is_empty() {
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(std::env::var("FLIGHT_DUMP").unwrap_or_else(|_| "/tmp/flight_rs.bin".into()))
+                {
+                    let _ = f.write_all(buf);
+                }
+            }
+            self.sink.write(buf)
+        }
+        ///
         /// This function buffers plaintext sent before the
         /// TLS handshake completes, and sends it as soon
         /// as it can.  See [`ConnectionCommon::set_buffer_limit`] to control
         /// the size of this buffer.
         ///
-        /// If the connection previously encountered a fatal error (for example, while
-        /// processing received data in [`Connection::process_new_packets`]), this returns
-        /// that error, even if `buf` is empty.
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.sink.write(buf)
-        }
-
         fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
             self.sink.write_vectored(bufs)
         }

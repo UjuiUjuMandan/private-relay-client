@@ -71,7 +71,7 @@ async fn read_frame<T: AsyncReadExt + Unpin>(r: &mut T) -> Result<Frame> {
     let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | hdr[2] as usize;
     let typ = hdr[3];
     let flags = hdr[4];
-    let stream = ((hdr[5] as u32) << 16) | ((hdr[6] as u32) << 8) | hdr[7] as u32;
+    let stream = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]);
     let mut payload = vec![0u8; len];
     if len > 0 {
         r.read_exact(&mut payload).await?;
@@ -92,7 +92,7 @@ fn frame_bytes(typ: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     out.push(len as u8);
     out.push(typ);
     out.push(flags);
-    out.extend_from_slice(&stream.to_be_bytes()[1..4]);
+    out.extend_from_slice(&stream.to_be_bytes());
     out.extend_from_slice(payload);
     out
 }
@@ -117,6 +117,8 @@ pub struct Tunnel {
     recv: mpsc::Receiver<Vec<u8>>,
     to_writer: Option<mpsc::Sender<ToWriter>>,
     done: Arc<tokio::sync::Notify>,
+    /// bytes received but not yet consumed by a short caller read
+    pending: Vec<u8>,
 }
 
 impl Tunnel {
@@ -176,12 +178,20 @@ impl AsyncRead for Tunnel {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
+        // serve buffered remainder first (never drop tunnel bytes)
+        if !this.pending.is_empty() {
+            let n = this.pending.len().min(buf.remaining());
+            let rest = this.pending.split_off(n);
+            buf.put_slice(&this.pending[..n]);
+            this.pending = rest;
+            return Poll::Ready(Ok(()));
+        }
         match this.recv.poll_recv(cx) {
             Poll::Ready(Some(chunk)) => {
                 let n = chunk.len().min(buf.remaining());
                 buf.put_slice(&chunk[..n]);
                 if n < chunk.len() {
-                    log::debug!("dropped {} tunnel bytes (short read)", chunk.len() - n);
+                    this.pending = chunk[n..].to_vec();
                 }
                 Poll::Ready(Ok(()))
             }
@@ -331,11 +341,17 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
                                                                            // send the connection preface/settings and the HEADERS as separate TLS
                                                                            // records (the Go client writes them as separate Write calls; Akamai's
                                                                            // edge mis-parses a single coalesced record)
-    tls.write_all(&head).await?;
-    tls.flush().await?;
-    tls.write_all(&frame_bytes(TYPE_HEADERS, 0x4, 1, &hdr_block))
-        .await?;
-    tls.flush().await?;
+                                                                           // four separate TLS records mirroring Go's per-Write record boundaries:
+                                                                           // [preface 24][settings 33][winupd 13][headers]
+    let mut rest = head.clone();
+    let rec_preface: Vec<u8> = rest.drain(..24).collect();
+    let rec_settings: Vec<u8> = rest.drain(..33).collect();
+    let rec_winupd: Vec<u8> = rest.drain(..13).collect();
+    let rec_chain = frame_bytes(TYPE_HEADERS, 0x4, 1, &hdr_block);
+    for r in [&rec_preface, &rec_settings, &rec_winupd, &rec_chain] {
+        tls.write_all(r).await?;
+        tls.flush().await?;
+    }
     log::debug!(
         "h2 preface+headers sent ({} + {} bytes)",
         head.len(),
@@ -373,8 +389,31 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
                 }
                 let mut dec = httlib_hpack::Decoder::default();
                 let mut decoded: Vec<(Vec<u8>, Vec<u8>, u8)> = Vec::new();
-                if dec.decode_exact(&mut f.payload, &mut decoded).is_ok() {
-                    got = decoded.into_iter().map(|(k, v, _)| (k, v)).collect();
+                log::debug!("HEADERS raw payload: {}", hex::encode(&f.payload));
+                match dec.decode_exact(&mut f.payload, &mut decoded) {
+                    Ok(n) => log::debug!("decoded {n} headers"),
+                    Err(e) => log::debug!("hpack decode failed: {e:?}"),
+                }
+                log::debug!("decoded list: {} entries", decoded.len());
+                if got.is_empty() {
+                    // minimal fallback: indexed :status (static idx 8 = 200,
+                    // 9 = 204, 10 = 206, 11 = 304, 12 = 400, 13 = 404, 14 = 500)
+                    if let Some(&first) = f.payload.first() {
+                        if first & 0x80 != 0 {
+                            let idx = (first & 0x7f) as usize;
+                            let statuses =
+                                [8, 200, 9, 204, 10, 206, 11, 304, 12, 400, 13, 404, 14, 500];
+                            if let Some(pos) =
+                                (0..statuses.len()).step_by(2).find(|i| statuses[*i] == idx)
+                            {
+                                got.push((
+                                    b":status".to_vec(),
+                                    statuses[pos + 1].to_string().into_bytes(),
+                                ));
+                                log::debug!("fallback :status {}", statuses[pos + 1]);
+                            }
+                        }
+                    }
                 }
                 status = got
                     .iter()
@@ -434,8 +473,22 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
                     Ok(f) => f,
                     Err(_) => break,
                 };
+                log::debug!(
+                    "reader: frame type={} flags={:x} sid={} len={}",
+                    f.typ,
+                    f.flags,
+                    f.stream,
+                    f.payload.len()
+                );
                 match f.typ {
                     TYPE_DATA => {
+                        if std::env::var("TUNNEL_DUMP").is_ok() {
+                            log::debug!(
+                                "tunnel RX {}B: {}",
+                                f.payload.len(),
+                                hex::encode(&f.payload[..f.payload.len().min(64)])
+                            );
+                        }
                         let inc = f.payload.len() as i64;
                         recv_conn -= inc;
                         recv_stream -= inc;
@@ -540,6 +593,13 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
         while let Some(msg) = out_rx.recv().await {
             match msg {
                 ToWriter::Data(data, end) => {
+                    if std::env::var("TUNNEL_DUMP").is_ok() {
+                        log::debug!(
+                            "tunnel TX {}B: {}",
+                            data.len(),
+                            hex::encode(&data[..data.len().min(64)])
+                        );
+                    }
                     let mut off = 0usize;
                     while off < data.len() {
                         let cap = {
@@ -599,6 +659,7 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
         recv: in_rx,
         to_writer: Some(out_tx),
         done: Arc::new(tokio::sync::Notify::new()),
+        pending: Vec::new(),
     };
     Ok(tunnel)
 }

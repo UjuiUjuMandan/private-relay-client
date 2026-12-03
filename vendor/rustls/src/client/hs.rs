@@ -246,43 +246,15 @@ fn emit_client_hello_for_retry(
         }
     }
 
-    // Go-stdlib hello mimicry: exact scheme order + lists
-    {
-        // Go's sigalgs use values 0x0904-0x0906 (rsa_pss_pss), which this
-        // vendored crate names ML_DSA_* — the wire bytes are identical.
-        use crate::enums::SignatureScheme as S;
-        let go_sigalgs = [
-            S::ML_DSA_44,
-            S::ML_DSA_65,
-            S::ML_DSA_87,
-            S::RSA_PSS_SHA256,
-            S::ECDSA_NISTP256_SHA256,
-            S::ED25519,
-            S::RSA_PSS_SHA384,
-            S::RSA_PSS_SHA512,
-            S::RSA_PKCS1_SHA256,
-            S::RSA_PKCS1_SHA384,
-            S::RSA_PKCS1_SHA512,
-            S::ECDSA_NISTP384_SHA384,
-            S::ECDSA_NISTP521_SHA512,
-        ];
-        exts.signature_schemes = Some(go_sigalgs.to_vec());
-        let mut cert_algs = go_sigalgs.to_vec();
-        cert_algs.push(S::RSA_PKCS1_SHA1);
-        cert_algs.push(S::ECDSA_SHA1_Legacy);
-        exts.signature_algorithms_cert = Some(cert_algs);
-        let go_groups = [
-            crate::msgs::enums::NamedGroup::X25519MLKEM768,
-            crate::msgs::enums::NamedGroup::secp256r1MLKEM768,
-            crate::msgs::enums::NamedGroup::secp384r1MLKEM1024,
-            crate::msgs::enums::NamedGroup::X25519,
-            crate::msgs::enums::NamedGroup::secp256r1,
-            crate::msgs::enums::NamedGroup::secp384r1,
-            crate::msgs::enums::NamedGroup::secp521r1,
-        ];
-        exts.named_groups = Some(go_groups.to_vec());
-        exts.signed_certificate_timestamp = Some(());
-        exts.renegotiation_info = Some(crate::msgs::base::PayloadU8::new(Vec::new()));
+    // Go-stdlib hello mimicry: exact scheme order + lists.
+    // Gated: only the RELAY-EDGE dial sets RUSTLS_GO_HELLO; connections to
+    // real origins keep the standard rustls hello.
+    if std::env::var("RUSTLS_GO_HELLO").is_ok() {
+        go_hello_mimicry(&mut exts);
+    }
+
+    if std::env::var("RUSTLS_GO_HELLO").is_ok() {
+        go_hello_mimicry(&mut exts);
     }
 
     match extra_exts.transport_parameters.clone() {
@@ -434,11 +406,13 @@ fn emit_client_hello_for_retry(
     // Go sends renegotiation_info as an EXTENSION (empty), not the SCSV —
     // match it (we already emit ExtensionType::RenegotiationInfo).
 
-    // Go-stdlib hello mimicry: offer the four CBC suite VALUES rustls dropped
-    // (byte-identical hello; the edge picks TLS_AES_128_GCM_SHA256 in practice)
+    // Go-stdlib hello mimicry (RUSTLS_GO_HELLO): offer the four CBC suite
+    // VALUES rustls dropped (the edge picks TLS_AES_128_GCM_SHA256 in practice)
     let mut cipher_suites_with_cbc: Vec<_> = cipher_suites.clone();
-    for (pos, val) in [0xc009u16, 0xc013, 0xc00a, 0xc014].iter().enumerate() {
-        cipher_suites_with_cbc.insert(6 + pos, CipherSuite::from(*val));
+    if std::env::var("RUSTLS_GO_HELLO").is_ok() {
+        for (pos, val) in [0xc009u16, 0xc013, 0xc00a, 0xc014].iter().enumerate() {
+            cipher_suites_with_cbc.insert(6 + pos, CipherSuite::from(*val));
+        }
     }
     let _ = &cipher_suites_with_cbc;
     let mut chp_payload = ClientHelloPayload {
@@ -1250,4 +1224,42 @@ impl Deref for ClientSessionValue {
     fn deref(&self) -> &Self::Target {
         self.common()
     }
+}
+
+fn go_hello_mimicry(exts: &mut crate::msgs::handshake::ClientExtensions<'static>) {
+        // Go's sigalgs use values 0x0904-0x0906 (rsa_pss_pss), which this
+        // vendored crate names ML_DSA_* — the wire bytes are identical.
+        use crate::enums::SignatureScheme as S;
+        let go_sigalgs = [
+            S::ML_DSA_44,
+            S::ML_DSA_65,
+            S::ML_DSA_87,
+            S::RSA_PSS_SHA256,
+            S::ECDSA_NISTP256_SHA256,
+            S::ED25519,
+            S::RSA_PSS_SHA384,
+            S::RSA_PSS_SHA512,
+            S::RSA_PKCS1_SHA256,
+            S::RSA_PKCS1_SHA384,
+            S::RSA_PKCS1_SHA512,
+            S::ECDSA_NISTP384_SHA384,
+            S::ECDSA_NISTP521_SHA512,
+        ];
+        exts.signature_schemes = Some(go_sigalgs.to_vec());
+        let mut cert_algs = go_sigalgs.to_vec();
+        cert_algs.push(S::RSA_PKCS1_SHA1);
+        cert_algs.push(S::ECDSA_SHA1_Legacy);
+        exts.signature_algorithms_cert = Some(cert_algs);
+        let go_groups = [
+            crate::msgs::enums::NamedGroup::X25519MLKEM768,
+            crate::msgs::enums::NamedGroup::secp256r1MLKEM768,
+            crate::msgs::enums::NamedGroup::secp384r1MLKEM1024,
+            crate::msgs::enums::NamedGroup::X25519,
+            crate::msgs::enums::NamedGroup::secp256r1,
+            crate::msgs::enums::NamedGroup::secp384r1,
+            crate::msgs::enums::NamedGroup::secp521r1,
+        ];
+        exts.named_groups = Some(go_groups.to_vec());
+        exts.signed_certificate_timestamp = Some(());
+        exts.renegotiation_info = Some(crate::msgs::base::PayloadU8::new(Vec::new()));
 }
