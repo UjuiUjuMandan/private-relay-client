@@ -156,6 +156,9 @@ fn build_pool(
                 // Apple ingress is h3/RPK-only; mask-h2 h2 fallback is dead.
                 rpk: true,
                 tls_pin: config::pin_spki(srv).ok().flatten(),
+                quic: true,
+                // §18: CONNECT uri = exit edge; the origin hop rides inside.
+                connect_target: Some(exit_edge_host(servers, &exit)),
                 ..Default::default()
             });
         }
@@ -197,6 +200,7 @@ fn build_pool(
             // Cloudflare cp* edges only complete RFC 7250 RPK handshakes
             rpk: vendor.eq_ignore_ascii_case("CloudFlare"),
             tls_pin: config::pin_spki(srv).ok().flatten(),
+            quic: h3,
             ..Default::default()
         });
     }
@@ -207,6 +211,14 @@ fn build_pool(
         scheme_for(blob)
     );
     Ok(out)
+}
+
+/// host:port of the exit vendor's first edge (for chained CONNECTs).
+fn exit_edge_host(servers: &[config::Server], exit: &str) -> String {
+    config::by_vendor(servers, &title_vendor(exit))
+        .first()
+        .and_then(|s| config::host_port(s).ok())
+        .unwrap_or_else(|| "us-pst.exp.fastly-masque.net:2495".to_string())
 }
 
 fn load(bundle_path: &str) -> Result<tokens::Bundle> {
@@ -231,7 +243,15 @@ async fn run_test(args: TestArgs) -> Result<()> {
     let mut last = None;
     let mut tunnel = None;
     for o in &pool {
-        match masque::dial(o, &args.origin).await {
+        let r = if o.connect_target.is_some() {
+            // chained: h3 CONNECT to the exit edge over the ingress, then the
+            // egress h2 CONNECT to the origin rides inside (TLS to the egress
+            // host first — its cert validates, §18/§19).
+            masque::dial_chained(o, &args.origin).await
+        } else {
+            masque::dial(o, &args.origin).await
+        };
+        match r {
             Ok(t) => {
                 tunnel = Some(t);
                 break;

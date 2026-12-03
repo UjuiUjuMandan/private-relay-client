@@ -64,3 +64,6 @@ name = "fastly_sync"
 
 [[example]]
 name = "quinn_h3"
+
+[[example]]
+name = "quic_probe"

@@ -31,6 +31,9 @@ pub struct Options {
     pub tls_pin: Option<Vec<u8>>,
     /// Offer the RFC 7250 rpk extension (Apple ingress / CF cp* edges).
     pub rpk: bool,
+    /// Dial the edge over QUIC/h3 (quinn + h3 crate) instead of TCP/h2.
+    /// Initial DCID is 8 bytes — some edges drop 20-byte ones (§19).
+    pub quic: bool,
 }
 
 impl Options {

@@ -1011,3 +1011,30 @@ h3, groups ONLY 0x11ec (MLKEM768X25519), key_share 0x11ec+0x001d,
 sig_algs ONLY ecdsa_secp256r1_sha256 (0002 0403), **ext 20
 server_certificate_type = 0x02 (RPK)** — RFC 7250 rpk offer. Our rustls
 RPK hello is accepted as-is (no fingerprint gate on this ingress so far).
+
+## 19. h2/h3 transport matrix (Dec 3 evening) — all cells exercised
+
+Both transports wired into the client: `--h3` on `test`/`socks` dials the
+edge over QUIC (quinn + vendored-rustls RPK verifier, ALPN h3, **8-byte
+Initial DCID** — several edges drop 20-byte CIDs; DCID length was the
+reason quinn "timeouts" differed from aioquic's OK), CONNECT via the h3
+crate, tunnel = the bidirectional stream body. `--h2` = the existing TCP
+path. Apple entries chain: h3 CONNECT to the ingress with uri = exit edge
++ Apple PAT (+exit token as second `proxy-authorization` where useful).
+
+| Cell (ingress→egress, entry transport) | Result |
+|---|---|
+| Fastly→Fastly, **h2** (TCP 2495) | ✅ 200 + real origin flight, repeatable |
+| Fastly→Fastly, **h3** (UDP 2495) | ✖ edge closes the connection on any CONNECT (H3_GENERAL_PROTOCOL_ERROR) with any token — Fastly's h3 dataplane exists (QUIC handshake OK) but doesn't serve CONNECT to us |
+| CloudFlare→CloudFlare, **h2** (TCP 443) | ✅ 200, repeatable |
+| CloudFlare→CloudFlare, **h3** (UDP 443) | ✅✅ 200 + `proxy-status: Cloudflare-Proxy; next-hop=…` + real origin flight, repeatable (probe AND `relayd --h3`) |
+| Akamai→Akamai, **h2** | ~ flaky edge: 1/6 earlier today → 0/10 bursts later; Go client EOFs identically (read frame: EOF) |
+| Akamai→Akamai, **h3** (UDP 443) | ✖ QUIC handshake OK (8-B DCID) but CONNECT always 400 (any token/authority variant tried) |
+| Apple→Fastly, **h3** entry | ✅ 200 + next-hop fastly:2495 + real origin flight (h3 ingress → masque-h2 egress → origin TLS) |
+| Apple→CF, **h3** entry | ⚠ CONNECT 200 + next-hop CF:443, but the raw pipe hits CF's TLS:443 (masque at CF is QUIC-only) → inner hello `eof`; structurally unsupported this way |
+| Apple→Akamai, **h3** entry | ~ CONNECT 200 + next-hop; when Akamai's masque accepts the chained h2 CONNECT the origin answers (200+flight seen); currently edge-flaky, sometimes lands on Akamai's plain TLS:443 → alert 112 unrecognized_name |
+| Apple ingress, **h2** entry | ✖ mask-h2/TCP gateway is a different service (AppleHttpServer 400s CONNECT, §18) |
+
+Edges' QUIC listeners (QUIC handshake with 8-B DCID, verified): Fastly :2495
++ :443, CF cp4 :443, Akamai q1 :443 (multi-IP; staging IP set = wrong SNI →
+handshake failure 112), Apple mask :443.
