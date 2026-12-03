@@ -2,6 +2,7 @@
 //! vendored rustls RPK verifier + the h3 crate (proper SETTINGS/QPACK).
 use anyhow::Context as _;
 use std::sync::Arc;
+use quinn_proto::ConnectionIdGenerator as _;
 
 fn qvarint(v: u64) -> Vec<u8> {
     if v < 0x40 {
@@ -29,21 +30,34 @@ fn h3_frame(typ: u64, payload: &[u8]) -> Vec<u8> {
 async fn main() -> anyhow::Result<()> {
     let bun = relayd::tokens::Bundle::load("tokens/bundle.json")?;
     let blobs = bun.all();
-    let apple = relayd::tokens::best_for(&blobs, "Apple").context("no Apple PAT")?;
-    let fastly = relayd::tokens::best_for(&blobs, "Fastly")?;
-    let apple_scheme = if apple.lead == 0x00 { "PrivateToken" } else { "PrivacyToken" };
-    let fastly_scheme = if fastly.lead == 0x00 { "PrivateToken" } else { "PrivacyToken" };
+    let tok_vendor = std::env::var("TOK").unwrap_or_else(|_| "Apple".into());
+    let tok = relayd::tokens::best_for(&blobs, &tok_vendor).context("no token for vendor")?;
+    let apple_scheme = if tok.lead == 0x00 { "PrivateToken" } else { "PrivacyToken" };
+    let fastly_scheme = apple_scheme;
+    let apple = &tok;
+    let fastly = &tok;
 
+    let ingress_host = std::env::var("INGRESS_HOST").unwrap_or_else(|_| "mask.icloud.com".into());
     let ip = std::env::var("INGRESS_IP").unwrap_or_else(|_| "17.248.163.74".into());
     let addr = format!("{ip}:443").parse()?;
+    let _ = &ip;
+    let ingress_port: u16 = std::env::var("INGRESS_PORT").unwrap_or_else(|_| "443".into()).parse()?;
+    let addr = format!("{ip}:{ingress_port}").parse()?;
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = relayd::tls::rpk_config(None, provider.clone())?;
-    tls.alpn_protocols = vec![b"h3".to_vec()];
     let qcfg = quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls)?));
+    let alpn = std::env::var("ALPN").unwrap_or_else(|_| "h3".into());
+    tls.alpn_protocols = vec![alpn.into_bytes()];
+    let mut qcfg = quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls)?));
+    qcfg.initial_dst_cid_provider(Arc::new(|| {
+        let mut g = quinn_proto::RandomConnectionIdGenerator::new(8);
+        g.generate_cid()
+    }));
     let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
     endpoint.set_default_client_config(qcfg);
     let connecting = endpoint.connect(addr, "mask.icloud.com")?;
+    let connecting = endpoint.connect(addr, ingress_host.as_str())?;
     let conn = tokio::time::timeout(std::time::Duration::from_secs(15), connecting).await??;
     println!("QUIC CONNECTED (RPK)");
 
@@ -56,15 +70,24 @@ async fn main() -> anyhow::Result<()> {
     println!("h3 client ready");
 
     let egress = std::env::var("EXIT_EDGE").unwrap_or_else(|_| "us-pst.exp.fastly-masque.net:2495".into());
-    let http_req = http::Request::builder()
+    let mut builder = http::Request::builder()
         .method("CONNECT")
-        .uri("https://us-pst.exp.fastly-masque.net:2495")
         .uri(format!("https://{egress}"))
-        .header("priority", "i")
+        .header("priority", std::env::var("PRIO").unwrap_or_else(|_| "i".into()))
         .header("proxy-authorization", format!("{} token={}", apple_scheme, apple.b64))
-        .header("sec-ch-geohash", "\"wx4f\"")
-        .body(())
-        .unwrap();
+        .header("sec-ch-geohash", format!("\"{}\"", std::env::var("GEO").unwrap_or_else(|_| "wx4f".into())))
+        .body(());
+    let mut http_req = builder.unwrap();
+    if std::env::var("PRIO").map(|v| v.is_empty()).unwrap_or(false) {
+        http_req.headers_mut().remove("priority");
+    }
+    if let Ok(a2) = std::env::var("AUTH2") {
+        if let Some((s2, t2)) = a2.split_once('|') {
+            if let Ok(v) = http::HeaderValue::from_str(&format!("{s2} token={t2}")) {
+                http_req.headers_mut().insert("proxy-authorization", v);
+            }
+        }
+    }
 
     let mut stream = tx.send_request(http_req).await?;
     println!("h3 CONNECT sent");
@@ -78,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
             }
             // send inner TLS ClientHello to the origin (reuse the captured boring hello
     // recorded at /tmp/tunnel_hello.bin if present)
-    if let Ok(hello) = std::fs::read("/tmp/tunnel_hello.bin") {
+    if let Ok(hello) = std::fs::read(std::env::var("HELLO").unwrap_or_else(|_| "/tmp/tunnel_hello.bin".into())) {
         use h3::client::RequestStream;
         use bytes::Buf as _;
         use bytes::BufMut as _;
