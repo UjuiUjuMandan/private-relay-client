@@ -44,7 +44,16 @@ async fn main() -> anyhow::Result<()> {
     let addr = format!("{ip}:{ingress_port}").parse()?;
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = relayd::tls::rpk_config(None, provider.clone())?;
+    let mut tls = if std::env::var("NO_RPK").is_ok() {
+        let mut c = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(relayd::tls::PinVerifier::new(None, provider.clone()))
+            .with_no_client_auth();
+        c
+    } else {
+        relayd::tls::rpk_config(None, provider.clone())?
+    };
     let alpn = std::env::var("ALPN").unwrap_or_else(|_| "h3".into());
     tls.alpn_protocols = vec![alpn.into_bytes()];
     let mut qcfg = quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls)?));
@@ -59,7 +68,11 @@ async fn main() -> anyhow::Result<()> {
     println!("QUIC CONNECTED (RPK)");
 
     let h3_conn = h3_quinn::Connection::new(conn);
-    let (mut driver, mut tx) = h3::client::new(h3_conn).await?;
+    let mut builder = h3::client::builder();
+    builder.send_grease(std::env::var("H3_GREASE").map(|v| v != "0").unwrap_or(true));
+    builder.enable_datagram(std::env::var("H3_DGRAM").map(|v| v != "0").unwrap_or(true));
+    builder.enable_extended_connect(std::env::var("H3_EXTCONN").map(|v| v != "0").unwrap_or(true));
+    let (mut driver, mut tx) = builder.build(h3_conn).await?;
     tokio::spawn(async move {
         let e = driver.wait_idle().await;
         println!("h3 driver done: {e:?}");
@@ -69,14 +82,19 @@ async fn main() -> anyhow::Result<()> {
     let egress = std::env::var("EXIT_EDGE").unwrap_or_else(|_| "us-pst.exp.fastly-masque.net:2495".into());
     let mut builder = http::Request::builder()
         .method("CONNECT")
+
         .uri(format!("https://{egress}"))
         .header("priority", std::env::var("PRIO").unwrap_or_else(|_| "i".into()))
+        .header("protocol", std::env::var("PROTOCOL").unwrap_or_default())
         .header("proxy-authorization", format!("{} token={}", apple_scheme, apple.b64))
-        .header("sec-ch-geohash", format!("\"{}\"", std::env::var("GEO").unwrap_or_else(|_| "wx4f".into())))
+        .header("sec-ch-geohash", { let g = std::env::var("GEO").unwrap_or_else(|_| "wx4f".into()); if g == "RAW" { "wx4f".into() } else { format!("\"{g}\"") } })
         .body(());
     let mut http_req = builder.unwrap();
     if std::env::var("PRIO").map(|v| v.is_empty()).unwrap_or(false) {
         http_req.headers_mut().remove("priority");
+    }
+    if std::env::var("PROTOCOL").map(|v| v.is_empty()).unwrap_or(false) {
+        http_req.headers_mut().remove("protocol");
     }
     if let Ok(a2) = std::env::var("AUTH2") {
         if let Some((s2, t2)) = a2.split_once('|') {
@@ -86,6 +104,11 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    if std::env::var("NO_REQ").is_ok() {
+        println!("control+settings only; idling 15s");
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        return Ok(());
+    }
     let mut stream = tx.send_request(http_req).await?;
     println!("h3 CONNECT sent");
     // try to read response

@@ -1038,3 +1038,28 @@ path. Apple entries chain: h3 CONNECT to the ingress with uri = exit edge
 Edges' QUIC listeners (QUIC handshake with 8-B DCID, verified): Fastly :2495
 + :443, CF cp4 :443, Akamai q1 :443 (multi-IP; staging IP set = wrong SNI →
 handshake failure 112), Apple mask :443.
+
+## 20. Fixing the ✖ cells (Dec 3 night)
+
+**Apple→CF FIXED (6/6 repeatable).** Root cause: the chained TLS hop to the
+egress edge used the Go-mimicry (non-RPK) hello; **CF's masque edges require
+the RFC 7250 RPK offer** — handshake EOFed silently. `dial_chained` now
+picks the hello per exit vendor: RPK config for CF (and the Akamai q1 IPs
+keep the Go-mimicry hello), and Apple→CF is 200+flight every time.
+
+**Fastly→Fastly h3 = edge limitation, not a client bug.** Systematically
+ruled out: NO_RPK hello, ALPN variants (h3/masque/h3-masque/connect-udp),
+SETTINGS variants (grease off, H3_DATAGRAM, ENABLE_CONNECT_PROTOCOL,
+QPACK_MAX_TABLE_CAPACITY=4096 via a patched h3 crate), `:protocol` extended
+CONNECT forms (connect-ip/udp/tcp), no-priority, unquoted geohash — every
+variant gets `H3_GENERAL_PROTOCOL_ERROR` connection close exactly when the
+CONNECT hits the request stream; control+SETTINGS alone survive. And the
+**native client never sends UDP to Fastly** (/tmp/native.pcap: all UDP/443
+goes to 17.248.x only) — Apple's h3 usage is ingress-only; its Fastly
+dataplane is TCP/2495 h2. Fastly h3 on 2495 doesn't serve CONNECT.
+
+**Akamai:** all stacks (Rust direct, Rust chained, Go, 5 pinned IPs, both
+hello styles) have been refused since ~11:32 (settings/rollout on the
+edge); the same cells answered 200 earlier today (a641e1d5 SJC 10:28,
+a6423eac SEA 11:31). Akamai h3 CONNECT = 400 always. Passive evidence
+only — CDN isolation (router firewall) deferred to the weekend.

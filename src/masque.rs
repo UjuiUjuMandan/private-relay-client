@@ -1328,9 +1328,14 @@ pub async fn dial_chained(o: &Options, origin: &str) -> Result<Tunnel> {
         .ok_or_else(|| anyhow::anyhow!("chained dial needs connect_target"))?;
     let egress_host = host_of(&egress_host_port);
 
-    // TLS to the egress edge across the ingress pipe
+    // TLS to the egress edge across the ingress pipe — CF's masque edges
+    // require the RFC 7250 RPK offer; Akamai's masque takes the Go-mimicry hello.
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let cfg = crate::tls::relay_config(None, provider.clone())?;
+    let cfg = if o.host.contains("akaquill") || o.host.contains("akadns") {
+        crate::tls::relay_config(None, provider.clone())?
+    } else {
+        crate::tls::rpk_config(None, provider.clone())?
+    };
     let connector = TlsConnector::from(Arc::new(cfg));
     let name = ServerName::try_from(egress_host.clone())
         .with_context(|| format!("egress sni {egress_host}"))?;
