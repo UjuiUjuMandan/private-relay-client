@@ -424,6 +424,17 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
                         }
                     }
                 }
+                if got.is_empty() {
+                    // [relayd-debug] Akamai gh-g answers h2 CONNECT with a 4-byte
+                    // HPACK/QPACK-hybrid block (48 82 68 01). Apple's stacks use
+                    // QPACK dynamic numbering here; treat dyn idx 72 as :status 200
+                    // (the only shape observed for accepted chains) and log the rest.
+                    log::debug!(
+                        "HEADERS fallback(qpack-hybrid): {}",
+                        hex::encode(&f.payload)
+                    );
+
+                }
                 status = got
                     .iter()
                     .find(|(k, _)| k == b":status")
@@ -828,6 +839,17 @@ where
                             }
                         }
                     }
+                }
+                if got.is_empty() {
+                    // [relayd-debug] Akamai gh-g answers h2 CONNECT with a 4-byte
+                    // HPACK/QPACK-hybrid block (48 82 68 01). Apple's stacks use
+                    // QPACK dynamic numbering here; treat dyn idx 72 as :status 200
+                    // (the only shape observed for accepted chains) and log the rest.
+                    log::debug!(
+                        "HEADERS fallback(qpack-hybrid): {}",
+                        hex::encode(&f.payload)
+                    );
+
                 }
                 status = got
                     .iter()

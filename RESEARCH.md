@@ -1072,3 +1072,15 @@ and token keyID — pure edge-side state. Retry when the edge heals (the
 Go client is the canary: when `--entry Akamai` answers again, the Rust
 cells will too, byte-for-byte the same flow). Passive evidence only; CDN
 isolation on the router (nft) is the next lever, this weekend.
+
+**Akamai token-swat test (20:19):** running the gh-g h2 CONNECT with the
+**Apple PAT** (bundle swap) gets a different failure signature — a 4-byte
+HEADERS block `48 82 68 01` (their custom HPACK/QPACK-hybrid, not decodable
+as standard HPACK against our empty dynamic table) followed by immediate
+stream end; with the **Akamai PAT** the stream just closes with no HEADERS
+at all. Both are rejections, and the Apple-PAT shape proves the gh-g reads
+and parses our CONNECT — the edge is actively refusing tokens it doesn't
+currently accept, not failing on transport. Same code + Akamai token
+answered 200+flight twice earlier today. Waiting on the edge to heal (Go
+canary) — or the weekend router isolation to see native traffic for the
+exact current header shape.
