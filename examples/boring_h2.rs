@@ -21,14 +21,25 @@ async fn main() -> anyhow::Result<()> {
     let mut builder = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls())?;
     builder.set_alpn_protos(b"\x02h2")?;
     builder.set_verify(boring::ssl::SslVerifyMode::NONE);
-    let cx = builder.build().configure()?;
-    let tls = tokio_boring::connect(cx, "us-pst.exp.fastly-masque.net", {
+    builder.set_grease_enabled(false);
+    let mut cx = builder.build().configure()?;
+    if let Ok(list) = std::fs::read_to_string("/tmp/sni_list.txt") {
+        let names: Vec<String> = list.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        if let Some(sni) = names.first().cloned() {
+            println!("SNI shim: {sni}");
+            // the rotating name is used as the connect domain: into_ssl's
+            // set_hostname is the only client-side SNI source in BoringSSL.
+            OVERRIDE_SNI.with(|s| s.borrow_mut().replace(sni));
+        }
+    }
+    let domain = OVERRIDE_SNI.with(|s| s.borrow().clone().unwrap_or_else(|| "us-pst.exp.fastly-masque.net".to_string()));
+    let tls = tokio_boring::connect(cx, domain.as_str(), {
         let tcp = tokio::net::TcpStream::connect("us-pst.exp.fastly-masque.net:2495").await?;
         tcp.set_nodelay(true).ok();
         tcp
     })
     .await?;
-    println!("tls ok");
+    println!("tls ok, negotiated SNI: {:?}", tls.ssl().servername(boring::ssl::NameType::HOST_NAME));
     let mut tls = tls;
     tls.write_all(head).await?;
     tls.flush().await?;
