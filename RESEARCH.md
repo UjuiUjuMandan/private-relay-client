@@ -947,3 +947,35 @@ ruled out — the delta was the greeting parse only). Fixed: read NMETHODS
 byte, then `vec![0u8; nm[0]]`. Verified: greeting reply `05 00`, curl
 `--socks5-hostname` through the tunnel → HTTP 200 on example.com and
 google.com (Fastly entry, real content, ~1.4-1.9 s).
+
+## 17. Apple ingress: rotating SNI now emitted from boring (Dec 3 afternoon)
+
+**SNI override from boring works.** The boring SNI *callback* never runs on
+the client side (BoringSSL invokes `servername_callback` only in the SERVER
+handshake path; client hello SNI comes solely from the preset hostname via
+`SSL_set_tlsext_host_name` at `into_ssl` time — no per-SSL hook runs
+afterwards). Working routes:
+
+1. tokio-boring: `SslConnector::configure()` then `tokio_boring::connect(cx,
+   <rotating-name>, tcp)` — the **domain string** is the SNI source, so just
+   pass the rotating name as the connect domain and dial the edge IP/hosts
+   separately. Wire-verified: ClientHello carries `-vm.w24ho41a5jjrp4.sru`
+   with `us-pst` SNI removed. Also `cx.set_use_server_name_indication(false)`
+   + `ssl.set_hostname()` does NOT work post-`configure()` (into_ssl runs
+   later and overwrites).
+2. A boring-sys patch (extensions.cc `ssl_check_clienthello_tlsext`
+   preflight) was built but is **unnecessary** — route 1 suffices; drop it.
+
+Hello parity with Apple's own h2-fallback hello: disabling GREASE
+(`set_grease_enabled(false)`) makes the boring ClientHello match Apple's
+extension set exactly — `[0,23,65281,10,11,35,16,13,51,45,43]` in the same
+order (boring sends MLKEM1024 first in key_share like Apple; 45/43 are
+also present; sizes 1493 vs Apple's 1493).
+
+**Remaining blocker for the native ingress entry is NOT the hello anymore:**
+the ingress returns SETTINGS(+ACK) then blackholes the request — identical
+behavior for the default SNI and both rotating names tried, while the Go
+client still completes 200s through Fastly at the same moment with the same
+bundle. So token/session state on that entry (which token store Apple maps
+to the native ingress, and what per-session state the SETTINGS/ACK exchange
+requires) is the open variable, not TLS.

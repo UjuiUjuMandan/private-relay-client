@@ -2,6 +2,10 @@
 //! TLS-fingerprint gate with a Chrome/Apple-family ClientHello.
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+thread_local! {
+    static OVERRIDE_SNI: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let go = std::fs::read("/tmp/go.h2dump")?;
