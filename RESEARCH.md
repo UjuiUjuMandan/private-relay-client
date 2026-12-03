@@ -1062,7 +1062,7 @@ dataplane is TCP/2495 h2. Fastly h3 on 2495 doesn't serve CONNECT.
 hello styles) have been refused since ~11:32 (settings/rollout on the
 edge); the same cells answered 200 earlier today (a641e1d5 SJC 10:28,
 a6423eac SEA 11:31). Akamai h3 CONNECT = 400 always. Passive evidence
-only — CDN isolation (router firewall) deferred to the weekend.
+only — CDN isolation (router firewall) is the planned next lever.
 
 **Akamai follow-up (19:55):** still refused on every stack (Rust h2 direct,
 Rust chained, Go; all resolved IPs pinned; h2 = silent TCP close after
@@ -1071,7 +1071,7 @@ answered 200 (a641e1d5 SJC 10:28, a6423eac SEA 11:31) with the SAME code
 and token keyID — pure edge-side state. Retry when the edge heals (the
 Go client is the canary: when `--entry Akamai` answers again, the Rust
 cells will too, byte-for-byte the same flow). Passive evidence only; CDN
-isolation on the router (nft) is the next lever, this weekend.
+isolation on the router (nft) is the next lever.
 
 **Akamai token-swat test (20:19):** running the gh-g h2 CONNECT with the
 **Apple PAT** (bundle swap) gets a different failure signature — a 4-byte
@@ -1082,7 +1082,7 @@ at all. Both are rejections, and the Apple-PAT shape proves the gh-g reads
 and parses our CONNECT — the edge is actively refusing tokens it doesn't
 currently accept, not failing on transport. Same code + Akamai token
 answered 200+flight twice earlier today. Waiting on the edge to heal (Go
-canary) — or the weekend router isolation to see native traffic for the
+canary) — or router-level CDN isolation to see native traffic for the
 exact current header shape.
 
 **Akamai h3 400 root shape (20:30):** the gh-g h3 request path rejects **any**
@@ -1093,3 +1093,20 @@ is an edge-side h3 request-path gate/defect, not an encoding issue (control
 + SETTINGS alone idle fine; manual QPACK encoder/decoder streams added
 nothing). Akamai h2's silent close and h3's 400 both appeared at the same
 ~11:32 boundary — one edge state, two transports.
+
+## 21. Router CDN-isolation experiment (planned)
+
+A staging router firewall file exists (local copy in the session notes,
+NOT in the repo) with four commented "modes" for forcing the native client
+onto one relay edge at a time by dropping UDP/443+2495 to the others
+(TCP/h2 paths stay open). Syntax-checked with `nft -c`; inert until a mode
+is uncommented. When enabled, capture points: the `cdn_fwd` chain counters,
+native flow destinations via nettop, and the helper's `lsqpack_enc_enc_str`
+stream for the header shapes per forced entry.
+
+| mode | effect | what we get |
+|---|---|---|
+| FORCE-H2 | drop UDP 443+2495 to ALL relay edges | reproduce the historical h2-fallback capture state |
+| ISOLATE-AKAMAI | drop Apple+Fastly+CF UDP (keep Akamai) | native client forced onto Akamai only → does its h3 CONNECT still 400, and what h2 header shape does it use |
+| ISOLATE-CLOUDFLARE | drop Apple+Fastly UDP (keep CF+Akamai) | CF vs Akamai comparison |
+| ISOLATE-APPLE | drop Fastly+CF+Akamai UDP (keep Apple) | Apple-h3-only baseline |
