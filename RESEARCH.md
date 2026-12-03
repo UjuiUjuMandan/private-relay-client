@@ -979,3 +979,35 @@ client still completes 200s through Fastly at the same moment with the same
 bundle. So token/session state on that entry (which token store Apple maps
 to the native ingress, and what per-session state the SETTINGS/ACK exchange
 requires) is the open variable, not TLS.
+
+## 18. TWO-HOP TUNNEL WORKS FROM RUST — Apple ingress via h3/QUIC (Dec 3 evening)
+
+**The Apple ingress is h3/QUIC-only, and RPK-requesting is mandatory.** The
+400/401 blackholes came from the WRONG transport: the TCP/443 gateway at
+17.248.195.29 answers CONNECT with `AppleHttpServer` 400s (it is not the
+relay ingress), while `mask.icloud.com:443` is h3-only (the Go client's
+quic handshake CRYPTO_ERROR 0x128 also gets past it but was the wrong
+layer). Proven path (examples/quinn_h3.rs):
+
+1. **QUIC to `mask.icloud.com:443`** with the vendored rustls **RPK verifier**
+   (`rpk_config` + `OfferRpk`, ALPN h3) via **quinn + quinn-proto on our
+   vendored rustls fork**. NOTE: system resolver fake-IPs mask.icloud.com →
+   6.0.0.66 (phantomsocks); dial the real IP directly (17.248.163.74 etc.).
+2. **h3 crate (0.0.8) + h3-quinn** for the request stream — hand-rolled h2
+   framing/QPACK fails with H3_SETTINGS_ERROR (0x109)/H3 frame errors; the
+   crate emits correct control/SETTINGS/QPACK streams.
+3. Request: `CONNECT` with **exactly ONE proxy-authorization header (the
+   Apple PAT, PrivateToken)** to `https://<egress-edge>` → **STATUS 200**
+   with `proxy-status: PrivacyProxy; next-hop="<egress IP>:2495"`. Both
+   auth headers together → **401 proxy_internal_response**; zero → 401.
+   The Go client's two-auth-header-on-CONNECT design was wrong for this
+   ingress — the EXIT vendor token belongs on the chained egress hop.
+4. Sending an origin's inner TLS ClientHello on the bidirectional tunnel →
+   **TLS ServerHello flight (1315 B) comes back through the relay**: Rust →
+   Apple ingress → Fastly egress → origin, end-to-end.
+
+Native h3 ClientHello (decrypted QUIC Initial from /tmp/native.pcap): ALPN
+h3, groups ONLY 0x11ec (MLKEM768X25519), key_share 0x11ec+0x001d,
+sig_algs ONLY ecdsa_secp256r1_sha256 (0002 0403), **ext 20
+server_certificate_type = 0x02 (RPK)** — RFC 7250 rpk offer. Our rustls
+RPK hello is accepted as-is (no fingerprint gate on this ingress so far).

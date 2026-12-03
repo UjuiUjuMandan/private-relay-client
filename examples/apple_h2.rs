@@ -63,6 +63,7 @@ fn b64token(scheme: &str, blob: &relayd::tokens::Blob) -> String {
 #[tokio::main]
 async fn main() -> Result<()> {
     let bun = relayd::tokens::Bundle::load("/tmp/fresh_bundle.json")?;
+    let bun = relayd::tokens::Bundle::load("tokens/bundle.json")?;
     let blobs = bun.all();
     let apple = relayd::tokens::best_for(&blobs, "Apple").context("no Apple PAT in bundle")?;
     // egress relay from argv[1]: Fastly | Apple_Relay | Apple_Native_Relay ...
