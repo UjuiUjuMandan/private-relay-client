@@ -913,3 +913,22 @@ try, but extension ORDER is fixed per stack.
 Native hello capture + PCAP: `/tmp/native.pcap`, `/tmp/native2.pcap`;
 dissection commands in this section. ClientHello (native) also decoded:
 ciphers GREASE-first; SNI see above; `session_id` 32B random.
+
+## 15. ROOT CAUSE + RUST DATA PLANE WORKS (Dec 3)
+
+**The "TLS fingerprint gate" was our own bug.** The vendored-framing Writer
+slice `sid.to_be_bytes()[1..4]` emitted a **3-byte stream id** — every h2
+frame we sent was one byte short, so every edge parsed our frames shifted
+(read_frame had the mirror bug). After the fix:
+
+| Entry (Rust, no Go involved) | Result |
+|---|---|
+| Fastly `us-pst.exp.fastly-masque.net:2495` | **CONNECT 200 + real origin content, repeatable** (example.com:80 HTML; :443 inner TLS + GET via google.com) |
+| Cloudflare `cp4` (RPK, wired per-vendor) | **CONNECT 200 + real content, repeatable** |
+| Akamai `q1.us-pst.gh-g.v1.akaquill.net:443` | **CONNECT 200 + real content (1 of 3 attempts)** — edge state flaky; the Go client EOFs 2/2 at the same time, so not a rustls issue |
+| Apple ingress (mask.icloud.com/mask-h2) | TLS/RPK completes; h2 needs the **rotating per-session SNI** (§14) — source not yet extracted (not in unified-log dumps; OHTTP-wrapped or computed) |
+
+Also: hello mimicry is gated behind `RUSTLS_GO_HELLO` (set only for edge
+dials) so inner TLS to real origins uses the vanilla rustls hello;
+`TUNNEL_DUMP` hex-logs the tunnel byte streams; `FLIGHT_DUMP` dumps the
+plaintext h2 flight from the vendored rustls Writer.
