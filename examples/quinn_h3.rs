@@ -39,14 +39,12 @@ async fn main() -> anyhow::Result<()> {
 
     let ingress_host = std::env::var("INGRESS_HOST").unwrap_or_else(|_| "mask.icloud.com".into());
     let ip = std::env::var("INGRESS_IP").unwrap_or_else(|_| "17.248.163.74".into());
-    let addr = format!("{ip}:443").parse()?;
     let _ = &ip;
     let ingress_port: u16 = std::env::var("INGRESS_PORT").unwrap_or_else(|_| "443".into()).parse()?;
     let addr = format!("{ip}:{ingress_port}").parse()?;
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = relayd::tls::rpk_config(None, provider.clone())?;
-    let qcfg = quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls)?));
     let alpn = std::env::var("ALPN").unwrap_or_else(|_| "h3".into());
     tls.alpn_protocols = vec![alpn.into_bytes()];
     let mut qcfg = quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls)?));
@@ -56,7 +54,6 @@ async fn main() -> anyhow::Result<()> {
     }));
     let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
     endpoint.set_default_client_config(qcfg);
-    let connecting = endpoint.connect(addr, "mask.icloud.com")?;
     let connecting = endpoint.connect(addr, ingress_host.as_str())?;
     let conn = tokio::time::timeout(std::time::Duration::from_secs(15), connecting).await??;
     println!("QUIC CONNECTED (RPK)");
