@@ -1207,12 +1207,6 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
             "proxy-authorization",
             format!("{} token={}", o.scheme, o.token_b64),
         );
-    if let (Some(s2), Some(t2)) = (&o.scheme2, &o.token2_b64) {
-        req = req.header(
-            "proxy-authorization",
-            format!("{s2} token={t2}"),
-        );
-    }
     if let Some(g) = &o.geohash {
         req = req.header("sec-ch-geohash", format!("\"{g}\""));
     }
@@ -1327,6 +1321,32 @@ async fn reqwest_no_tls_json(url: &str) -> Result<serde_json::Value> {
 /// egress-side pipe (probe-verified, §18/§19: the origin's TLS flight comes
 /// back over it). The exit token rides the ingress CONNECT as scheme2.
 pub async fn dial_chained(o: &Options, origin: &str) -> Result<Tunnel> {
-    let _ = origin;
-    dial_quic(o, origin).await
+    let mut ingress = dial_quic(o, origin).await?;
+    let egress_host_port = o
+        .connect_target
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("chained dial needs connect_target"))?;
+    let egress_host = host_of(&egress_host_port);
+
+    // TLS to the egress edge across the ingress pipe
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let cfg = crate::tls::relay_config(None, provider.clone())?;
+    let connector = TlsConnector::from(Arc::new(cfg));
+    let name = ServerName::try_from(egress_host.clone())
+        .with_context(|| format!("egress sni {egress_host}"))?;
+    let tls = connector
+        .connect(name, ingress)
+        .await
+        .with_context(|| format!("tls over ingress to {egress_host}"))?;
+
+    // standard h2 CONNECT to the origin with the exit token
+    let mut inner = Options {
+        host: egress_host_port.clone(),
+        server_name: Some(egress_host),
+        scheme: o.scheme2.clone().unwrap_or_else(|| "PrivacyToken".into()),
+        token_b64: o.token2_b64.clone().unwrap_or_default(),
+        geohash: o.geohash.clone(),
+        ..Default::default()
+    };
+    h2_dial_over(tls, &mut inner, origin).await
 }
