@@ -208,9 +208,21 @@ async fn main() -> Result<()> {
                 .unwrap_or_default()
             }
         });
-    out.extend_from_slice(&frame_bytes(0x1, 0x4, 1, &chain_block));
-    tls.write_all(&out).await?;
-    tls.flush().await?;
+    // four separate TLS records, mirroring Go's per-Write record boundaries
+    // four separate TLS records, mirroring Go's per-Write record boundaries
+    let mut settings = Vec::new();
+    for (id, v) in [(0x8u16, 1u32), (0x3, 100), (0x4, 0x100000), (0x5, 0x4000)] {
+        settings.extend_from_slice(&id.to_be_bytes());
+        settings.extend_from_slice(&v.to_be_bytes());
+    }
+    let rec_preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    let rec_settings = frame_bytes(0x4, 0, 0, &settings);
+    let rec_winupd = frame_bytes(0x8, 0, 0, &(0x100000u32 - 65535).to_be_bytes());
+    let rec_chain = frame_bytes(0x1, 0x4, 1, &chain_block);
+    for r in [&rec_preface, &rec_settings, &rec_winupd, &rec_chain] {
+        tls.write_all(r).await?;
+        tls.flush().await?;
+    }
     println!("preface + chaining CONNECT sent");
 
     let mut chain_status = String::new();

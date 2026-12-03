@@ -52,3 +52,9 @@ name = "apple_h2"
 
 [[example]]
 name = "mask_h2"
+
+[patch.crates-io]
+rustls = { path = "vendor/rustls" }
+
+[[example]]
+name = "fastly_sync"

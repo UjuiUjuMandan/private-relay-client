@@ -19,11 +19,24 @@ use sha2::{Digest, Sha256};
 pub struct PinVerifier {
     pin: Option<Vec<u8>>, // raw SPKI DER expected
     provider: Arc<CryptoProvider>,
+    want_rpk: bool, // accept/expect the server's RFC 7250 raw public key
 }
 
 impl PinVerifier {
     pub fn new(pin: Option<Vec<u8>>, provider: Arc<CryptoProvider>) -> Arc<Self> {
-        Arc::new(Self { pin, provider })
+        Arc::new(Self {
+            pin,
+            provider,
+            want_rpk: false,
+        })
+    }
+
+    pub fn new_rpk(pin: Option<Vec<u8>>, provider: Arc<CryptoProvider>) -> Arc<Self> {
+        Arc::new(Self {
+            pin,
+            provider,
+            want_rpk: true,
+        })
     }
 
     /// A bare RPK is `SEQUENCE { AlgorithmIdentifier, BIT STRING }` (two
@@ -119,9 +132,8 @@ impl PinVerifier {
 }
 
 impl ServerCertVerifier for PinVerifier {
-    // we accept the server's RFC 7250 raw public key (Apple ingress serves RPK)
     fn requires_raw_public_keys(&self) -> bool {
-        true
+        self.want_rpk
     }
 
     fn verify_server_cert(
@@ -268,14 +280,33 @@ fn x509_spki(cert: &[u8]) -> Option<Vec<u8>> {
 
 /// Client config for a plain-TLS relay edge (SPKI pin + TOFU).
 pub fn relay_config(pin: Option<Vec<u8>>, provider: Arc<CryptoProvider>) -> Result<ClientConfig> {
+    // plain Go-mimicry hello: no RFC 7250 cert-type extensions
+    std::env::set_var("RUSTLS_NO_CERT_TYPE_EXT", "1");
     // offer ONLY AES-128-GCM first (Go's negotiated choice) — the edge was
     // observed completing tunnels negotiated with AES-128
     let mut prov = (*provider).clone();
-    prov.cipher_suites.retain(|s| {
-        matches!(s, rustls::SupportedCipherSuite::Tls13(t)
-            if t.common.suite == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
-            || matches!(s, rustls::SupportedCipherSuite::Tls12(_))
-    });
+    // Go's hello cipher order: TLS1.2 ECDHE suites first, then the TLS1.3 ones
+    let go_order = [
+        rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+        rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+        rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+    ];
+    let mut suites: Vec<rustls::SupportedCipherSuite> = Vec::new();
+    for want in go_order {
+        if let Some(s) = prov.cipher_suites.iter().find(|s| match s {
+            rustls::SupportedCipherSuite::Tls13(t) => t.common.suite == want,
+            rustls::SupportedCipherSuite::Tls12(t) => t.common.suite == want,
+        }) {
+            suites.push(*s);
+        }
+    }
+    prov.cipher_suites = suites;
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(prov))
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
         .dangerous()
@@ -284,6 +315,9 @@ pub fn relay_config(pin: Option<Vec<u8>>, provider: Arc<CryptoProvider>) -> Resu
     let mut cfg = cfg;
     cfg.resumption = rustls::client::Resumption::disabled();
     cfg.alpn_protocols = vec![b"h2".to_vec()];
+    if std::env::var("SSLKEYLOGFILE").is_ok() {
+        cfg.key_log = Arc::new(rustls::KeyLogFile::new());
+    }
     Ok(cfg)
 }
 
@@ -334,7 +368,7 @@ pub fn rpk_config(pin: Option<Vec<u8>>, provider: Arc<CryptoProvider>) -> Result
     let cfg = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(PinVerifier::new(pin, provider.clone()))
+        .with_custom_certificate_verifier(PinVerifier::new_rpk(pin, provider.clone()))
         .with_client_cert_resolver(Arc::new(OfferRpk));
     let mut cfg = cfg;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"h3".to_vec()];
