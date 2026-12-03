@@ -55,9 +55,11 @@ async fn main() -> anyhow::Result<()> {
     });
     println!("h3 client ready");
 
+    let egress = std::env::var("EXIT_EDGE").unwrap_or_else(|_| "us-pst.exp.fastly-masque.net:2495".into());
     let http_req = http::Request::builder()
         .method("CONNECT")
         .uri("https://us-pst.exp.fastly-masque.net:2495")
+        .uri(format!("https://{egress}"))
         .header("priority", "i")
         .header("proxy-authorization", format!("{} token={}", apple_scheme, apple.b64))
         .header("sec-ch-geohash", "\"wx4f\"")
