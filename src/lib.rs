@@ -1,8 +1,11 @@
 //! relayd library core: config, tokens, TLS, MASQUE h2 tunnel, SOCKS5.
 
+pub mod bplist;
 pub mod config;
+pub mod conf;
 pub mod daemon;
 pub mod goodconfig;
+pub mod payload;
 pub mod masque;
 pub mod socks;
 pub mod tls;

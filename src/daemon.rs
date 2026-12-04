@@ -2,11 +2,11 @@
 //! = socks proxy + two loops (replaces local.pb.envset +
 //! local.goodconfig, both deleted):
 //!
-//!   1. policy loop — watches tools/policyblock/mode (the "config");
-//!      on change applies POLICY=<mode> + DYLD_INSERT_LIBRARIES with
-//!      `launchctl setenv` (lands in the GUI domain — this daemon IS a
-//!      gui/501 job, so its launchctl hits the launchd that owns NSP)
-//!      and restarts NSP.
+//!   1. policy loop — watches relayd.toml ([policy].mode is the live
+//!      config); on change applies POLICY=<mode> +
+//!      DYLD_INSERT_LIBRARIES with `launchctl setenv` (lands in the
+//!      GUI domain — this daemon IS a gui/501 job, so its launchctl
+//!      hits the launchd that owns NSP) and restarts NSP.
 //!   2. goodconfig loop — every INTERVAL, installs the known-good
 //!      config through relayd's own SOCKS listener (only in
 //!      allow|pin mode).
@@ -18,8 +18,8 @@ use anyhow::Result;
 use crate::goodconfig;
 
 pub struct Args {
-    /// policyblock mode file (watched)
-    pub mode_file: String,
+    /// relayd.toml path (watched — [policy].mode is the live config)
+    pub conf_file: String,
     /// relayd's own SOCKS5 listener, for the goodconfig fetch route
     pub socks_listen: String,
     /// goodconfig install period
@@ -60,15 +60,19 @@ fn apply_mode(mode: &str, uid: u32) {
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let mut last = read_mode(&args.mode_file);
-    let mut next = None;
+    let mut last = read_mode(&args.conf_file);
+    let mut next = Some(std::time::Instant::now() + args.interval);
     log::info!("daemon: policy mode = {last:?}; goodconfig every {:?}", args.interval);
-    // apply the mode we started with
+    // apply the mode we started with. NSP reads env only at spawn,
+    // and it may be running under a STALE env from before this
+    // daemon started (or from a manual env.sh run) — always restart
+    // it once at startup so the config takes effect.
     apply_mode(&last, args.uid);
+    restart_nsp();
 
     loop {
         // 1. policy mode watcher (1 s poll — the file is tiny)
-        let m = read_mode(&args.mode_file);
+        let m = read_mode(&args.conf_file);
         if m != last {
             log::info!("daemon: policy mode {last:?} → {m:?}: restart NSP");
             last = m.clone();
@@ -79,7 +83,7 @@ pub fn run(args: Args) -> Result<()> {
 
         // 2. goodconfig schedule
         if next_due(&mut next, args.interval) {
-            match goodconfig::run_once(&args.socks_listen) {
+            match goodconfig::run_once(&args.socks_listen, &last) {
                 Ok(s) => log::info!("goodconfig: {s}"),
                 Err(e) => log::warn!("goodconfig failed: {e}"),
             }
@@ -88,10 +92,14 @@ pub fn run(args: Args) -> Result<()> {
     }
 }
 
+/// Current policyblock mode from relayd.toml ([policy].mode).
 fn read_mode(path: &str) -> String {
-    std::fs::read_to_string(path)
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "off".into())
+    crate::conf::Daemon::load(path)
+        .map(|c| c.policy.mode.trim().to_string())
+        .unwrap_or_else(|e| {
+            log::warn!("config: {e:#}; keeping current mode");
+            String::new()
+        })
 }
 
 fn next_due(next: &mut Option<std::time::Instant>, interval: Duration) -> bool {

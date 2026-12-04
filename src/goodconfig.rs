@@ -1,51 +1,179 @@
-//! goodconfig loop for daemon mode — drives the install of the
+//! goodconfig loop for daemon mode — fetch + verify + install the
 //! known-good (non-region-locked) iPR config into
-//! com.apple.networkserviceproxy, periodically, routed through
-//! relayd's OWN SOCKS5 listener (no external proxy dependency).
-//!
-//! The payload assembly (NSKeyedArchiver binary plists with the exact
-//! archive shape macOS 26.6 expects) shells out to the proven Python
-//! tool tools/goodconfig/goodconfig.py — single source of truth for the
-//! byte format; this module owns the schedule + routing.
+//! com.apple.networkserviceproxy, routed through relayd's OWN SOCKS5
+//! listener (no external proxy dependency).
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::process::Command;
 
-pub const INSTALLER: &str = "tools/goodconfig/goodconfig.py";
-/// Payload only matters in allow|pin mode (ENV1 auto-off tears the
-/// divert down anyway).
-pub const MODE_FILE: &str = "tools/policyblock/mode";
+pub const DOMAIN: &str = "com.apple.networkserviceproxy";
+pub const DISK_VERSION: i64 = 24; // macOS 26.6 build expects 24 (27 = macOS 27 builds)
+const URL: &str = "https://mask-api.icloud.com/v6_2/fetchConfigFile";
 
-/// Current policyblock mode, "" if unreadable.
-pub fn current_mode() -> String {
-    std::fs::read_to_string(MODE_FILE)
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
-}
-
-/// One install run via the Python installer, proxied through relayd's
-/// own SOCKS5 listener. Returns the installer's stdout tail for logs.
-pub fn run_once(socks_listen: &str) -> Result<String> {
-    let mode = current_mode();
+/// One install run: fetch via relayd's SOCKS listener, verify,
+/// install. `mode` comes from relayd.toml ([policy].mode): the
+/// payload only matters in allow|pin (off mode tears the divert down
+/// anyway). Returns a log line.
+pub fn run_once(socks_listen: &str, mode: &str) -> Result<String> {
     if mode != "allow" && mode != "pin" {
         return Ok(format!("mode={mode}: payload not needed (off mode)"));
     }
-    let out = Command::new("python3")
+    if installed_healthy() {
+        return Ok("payload healthy, nothing to do".into());
+    }
+    let body = fetch(socks_listen)?;
+    let ok = split(&body)?;
+    let n = tier_count(&ok.cfg)?;
+    if n < 1 {
+        bail!("fetched config has {n} tier-2 policies — egress region unsupported; keeping existing payload");
+    }
+    log::info!("goodconfig: {n} tier-2 policies");
+    crate::payload::build_and_install(&ok.cfg, &ok.sig, &ok.certs)
+}
+
+/// GET the signed config wrapper through our own SOCKS5 listener.
+fn fetch(socks_listen: &str) -> Result<Vec<u8>> {
+    let model = Command::new("sysctl").arg("-n").arg("hw.model").output()?;
+    let ver = Command::new("sw_vers").arg("-productVersion").output()?;
+    let build = Command::new("sw_vers").arg("-buildVersion").output()?;
+    let client_info = format!(
+        "{} macOS;{};{}",
+        String::from_utf8_lossy(&model.stdout).trim(),
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        String::from_utf8_lossy(&build.stdout).trim(),
+    );
+    let out = Command::new("curl")
         .args([
-            INSTALLER,
-            "install",
-            "--via",
-            "socks",
-            "--proxy",
-            socks_listen,
-            "--force",
+            "-sS", "-f", "-m", "40", "-o", "/tmp/gc_body.bin", URL,
+            "--socks5-hostname", socks_listen,
+            "-H", &format!("X-Mask-Client-Info: {client_info}"),
+            "-H", "X-Mask-User-Tier: SUBSCRIBER_UNLIMITED",
         ])
         .output()
-        .with_context(|| format!("run {INSTALLER}"))?;
-    let mut tail = String::from_utf8_lossy(&out.stdout).to_string();
+        .context("curl fetch")?;
     if !out.status.success() {
-        tail.push_str(&String::from_utf8_lossy(&out.stderr));
-        anyhow::bail!("installer exit {}: {tail}", out.status);
+        bail!("fetch failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(tail.lines().last().unwrap_or("").to_string())
+    Ok(std::fs::read("/tmp/gc_body.bin")?)
+}
+
+pub struct SplitOk {
+    pub cfg: Vec<u8>,
+    pub sig: Vec<u8>,
+    pub certs: Vec<Vec<u8>>,
+}
+
+/// Split the signed-config wrapper protobuf into (cfg, sig, certs)
+/// and verify the ECDSA P-256 signature with the response's own leaf.
+pub fn split(body: &[u8]) -> Result<SplitOk> {
+    let (mut cfg, mut sig, mut certs): (Option<Vec<u8>>, Option<Vec<u8>>, Vec<Vec<u8>>) = (None, None, Vec::new());
+    let mut i = 0;
+    while i < body.len() {
+        let (k, ni) = varint(body, i)?;
+        i = ni;
+        let (f, wt) = (k >> 3, k & 7);
+        match wt {
+            2 => {
+                let (n, ni) = varint(body, i)?;
+                i = ni;
+                let v = body.get(i..i + n).context("wrapper trunc")?;
+                i += n;
+                match f {
+                    1 => cfg = Some(v.to_vec()),
+                    2 => sig = Some(v.to_vec()),
+                    3 => certs.push(v.to_vec()),
+                    _ => {}
+                }
+            }
+            0 => {
+                let (_, ni) = varint(body, i)?;
+                i = ni;
+            }
+            _ => bail!("not a signed config wrapper (wire type {wt})"),
+        }
+    }
+    let cfg = cfg.context("field 1 (config) missing")?;
+    let sig = sig.context("field 2 (signature) missing")?;
+    if certs.len() < 3 {
+        bail!("need 3 certificates, got {}", certs.len());
+    }
+    if !verify_sig(&cfg, &sig, &certs[0])? {
+        bail!("config signature invalid");
+    }
+    Ok(SplitOk { cfg, sig, certs })
+}
+
+fn varint(b: &[u8], mut i: usize) -> Result<(usize, usize)> {
+    let (mut r, mut s) = (0usize, 0usize);
+    loop {
+        let c = *b.get(i).context("varint oob")?;
+        i += 1;
+        r |= ((c & 0x7f) as usize) << s;
+        s += 7;
+        if c & 0x80 == 0 {
+            return Ok((r, i));
+        }
+    }
+}
+
+/// ECDSA P-256 verify via openssl (same trust path as the Python
+/// tool: signature over the config with the leaf's embedded pubkey).
+fn verify_sig(cfg: &[u8], sig: &[u8], leaf: &[u8]) -> Result<bool> {
+    std::fs::write("/tmp/gc_leaf.der", leaf)?;
+    let pubkey = Command::new("openssl")
+        .args(["x509", "-inform", "DER", "-in", "/tmp/gc_leaf.der", "-pubkey", "-noout"])
+        .output()?;
+    if !pubkey.status.success() {
+        bail!("openssl x509: {}", String::from_utf8_lossy(&pubkey.stderr));
+    }
+    std::fs::write("/tmp/gc_pub.pem", pubkey.stdout)?;
+    std::fs::write("/tmp/gc_sig.bin", sig)?;
+    std::fs::write("/tmp/gc_cfg.bin", cfg)?;
+    let r = Command::new("openssl")
+        .args(["dgst", "-sha256", "-verify", "/tmp/gc_pub.pem", "-signature", "/tmp/gc_sig.bin", "/tmp/gc_cfg.bin"])
+        .output()?;
+    Ok(String::from_utf8_lossy(&r.stdout).contains("Verified OK"))
+}
+
+/// Count tier-2 policies via the prebuilt helper.
+fn tier_count(cfg: &[u8]) -> Result<usize> {
+    std::fs::write("/tmp/gc_cfg.pb", cfg)?;
+    let r = Command::new("/Users/v/git/PrivateRelayFix/bin/nsp-tiers-prebuilt")
+        .arg("/tmp/gc_cfg.pb")
+        .output()?;
+    Ok(String::from_utf8_lossy(&r.stdout).trim().parse().unwrap_or(0))
+}
+
+/// Healthy = NSPConfiguration installed with a real config blob,
+/// UserTier == 2, >=1 tier-2 policy in the blob.
+fn installed_healthy() -> bool {
+    let out = match Command::new("defaults").args(["export", DOMAIN, "-"]).output() {
+        Ok(o) if o.status.success() => o.stdout,
+        _ => return false,
+    };
+    std::fs::write("/tmp/gc_live.plist", &out).ok();
+    let _ = Command::new("plutil").args(["-convert", "binary1", "/tmp/gc_live.plist"]).status();
+    let raw = match std::fs::read("/tmp/gc_live.plist") {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let v = match crate::bplist::parse(&raw) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let d = match v.as_dict() {
+        Some(d) => d,
+        None => return false,
+    };
+    let Some(cfgblob) = d.get("NSPConfiguration").and_then(|x| x.as_data()) else {
+        return false;
+    };
+    let Ok(arch) = crate::bplist::parse(cfgblob) else { return false };
+    let Ok((top, objs)) = crate::bplist::archive(&arch) else { return false };
+    let tier = top.get("UserTier").map(|t| t.deref(objs).as_int()).flatten();
+    let pcd = top
+        .get("ProxyConfigurationData")
+        .map(|t| t.deref(objs).as_data().map(|b| b.len()).unwrap_or(0))
+        .unwrap_or(0);
+    tier == Some(2) && pcd > 1000
 }
