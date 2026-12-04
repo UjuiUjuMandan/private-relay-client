@@ -1146,3 +1146,29 @@ Akamai relay v4/v6 and CF relay v6 are all dialed by NSP itself, not only
 server-driven egress hops. (The earlier "Akamai/Fastly/CF are never dialed
 by NSP" statements are retracted.) The Rust client's per-vendor entries
 mirror this topology.
+
+## 24. Matrix re-review (next day) + dual-stack dial fix
+
+Re-ran all 12 cells. Two fixes landed:
+
+**Fix 1 — dual-stack QUIC dial.** `dial_quic` bound a v4-only endpoint
+(`0.0.0.0:0`); mask edges resolve v6 first, so the ladder's first remote
+(`2620:149:a43:111::7`) bounced with quinn's "invalid remote address" and
+**all three Apple-chained cells failed**. `dial_quic` now binds a socket
+matching each remote's family (`0.0.0.0:0` / `[::]:0` per address).
+Apple→Fastly and Apple→CF are back to 200 immediately.
+
+**Current matrix:**
+
+| cell | state |
+|---|---|
+| Fastly h2 / CF h2 / CF h3 / Apple→Fastly / Apple→CF | ✅ working |
+| Fastly h3 | ✖ edge closes CONNECT (H3_GENERAL_PROTOCOL_ERROR) — client-side ruled out exhaustively (§20); no CONNECT service on Fastly h3 |
+| Akamai h2 | ✖ edge accepts the h2 session (TLS + SETTINGS + WU ack) but drops the CONNECT — token-gated refusal state; swat test (Apple PAT on the Akamai edge) returns the same 4-byte opaque block `48 82 68 01`, confirming the edge parses CONNECTs |
+| Akamai h3 | ✖ CONNECT → 400 with an empty header block — for ANY method (GET too, no token), while the identical GET on cp4 answers 403; control+SETTINGS alone idle fine → edge-side h3 request-path gate |
+| Apple→Akamai | ✖ chained to the same refusing Akamai edge state |
+
+All three ✖/⚠ are edge-side: our bytes are accepted at the transport layer
+and refused at the relay layer. Watching canary: the Go client fails
+identically, so any change must come from Akamai's side (token key roll /
+edge state), not from our stack.

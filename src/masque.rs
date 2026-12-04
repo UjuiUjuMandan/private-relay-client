@@ -1189,7 +1189,11 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
         if fake {
             continue; // fake-IP ranges (phantomsocks tproxy)
         }
-        let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
+        // bind a socket matching the remote family (mask edges resolve v6
+        // first; a v4-only socket rejects v6 remotes with "invalid remote
+        // address")
+        let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        let mut endpoint = quinn::Endpoint::client(bind.parse()?)?;
         endpoint.set_default_client_config(qcfg.clone());
         match endpoint.connect(*addr, &sni) {
             Ok(c) => match tokio::time::timeout(std::time::Duration::from_secs(15), c).await {
