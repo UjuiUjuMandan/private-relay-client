@@ -128,6 +128,54 @@ static void our_setTier(id self, SEL _cmd, id val) {
     else ((void(*)(id, SEL, id))objc_msgSend)(self, _cmd, v);
 }
 
+// ---- decoder-input capture: what does NSP feed NSKeyedUnarchiver? ----
+static IMP g_orig_decInit = NULL;
+static unsigned long g_slide = 0;
+static id our_decInit(id self, SEL _cmd, NSData *data, id *error, BOOL legacy) {
+    unsigned long ra = (unsigned long)__builtin_return_address(0);
+    @try {
+        if (data && [data length] >= 5) {
+            unsigned long len = [data length];
+            // dedupe: log each distinct (len, head8) once per process
+            unsigned char head8[8] = {0};
+            [data getBytes:head8 length:(len >= 8 ? 8 : len)];
+            unsigned long key = len ^ (head8[0]<<24 | head8[1]<<16 | head8[2]<<8 | head8[3])
+                              ^ (head8[4]<<24 | head8[5]<<16 | head8[6]<<8 | head8[7]);
+            static unsigned long seen[32] = {0}; static int seen_n = 0;
+            int dup = 0;
+            for (int i = 0; i < seen_n; i++) if (seen[i] == key) { dup = 1; break; }
+            if (!dup) {
+                if (seen_n < 32) seen[seen_n++] = key;
+                unsigned long off = g_slide ? (ra - g_slide) : 0;
+                char tag[96];
+                snprintf(tag, sizeof(tag), "DEC|len=%lu|ra=0x%lx|off=0x%lx", len, ra, off);
+                wline(tag, (const unsigned char *)[data bytes], (int)(len < 256 ? len : 256));
+            }
+        }
+    } @catch (NSException *e) {}
+    return g_orig_decInit
+        ? ((id(*)(id, SEL, NSData*, id*, BOOL))g_orig_decInit)(self, _cmd, data, error, legacy)
+        : nil;
+}
+
+// ---- plist parse capture: NSP's "Failed to create a decoder" path ----
+static IMP g_orig_plistData = NULL;
+static id our_plistData(id self, SEL _cmd, NSData *data, unsigned long opt, void *fmt, void **error) {
+    unsigned long ra = (unsigned long)__builtin_return_address(0);
+    @try {
+        if (data && [data length] > 1024) {
+            unsigned long off = g_slide ? (ra - g_slide) : 0;
+            char tag[96];
+            snprintf(tag, sizeof(tag), "PDEC|len=%ld|ra=0x%lx|off=0x%lx",
+                     (long)[data length], ra, off);
+            wline(tag, (const unsigned char *)[data bytes], (int)[data length]);
+        }
+    } @catch (NSException *e) {}
+    return g_orig_plistData
+        ? ((id(*)(id, SEL, NSData*, unsigned long, void*, void**))g_orig_plistData)(self, _cmd, data, opt, fmt, error)
+        : nil;
+}
+
 // ---- setHTTPBody swizzle ----
 static IMP g_orig_setHTTPBody = NULL;
 static void our_setHTTPBody(id self, SEL _cmd, NSData *body) {
@@ -515,6 +563,14 @@ static void policyblock_init(void) {
         }
     }
     NSLog(@"[policyblock] mode=%s takeover=%d pin=%d", mode ? mode : "(unset)", takeover, pin);
+    g_slide = _dyld_get_image_vmaddr_slide(0);
+    hook_method(objc_getClass("NSKeyedUnarchiver"),
+                "_initForReadingFromData:error:throwLegacyExceptions:",
+                (IMP)our_decInit, &g_orig_decInit);
+    Class plsm = objc_getClass("NSPropertyListSerialization");
+    if (plsm) hook_method(object_getClass(plsm),
+                "propertyListWithData:options:format:error:",
+                (IMP)our_plistData, &g_orig_plistData);
 
     // region-lock force: the subscription completion downgrades UserTier /
     // proxyAccountType to FREE (1) even when canUse=true. Force 2.

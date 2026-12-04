@@ -526,9 +526,12 @@ fn enc_obj(out: &mut Vec<u8>, v: &Val, ref_w: usize) {
             } else if (0..=0xffff).contains(i) {
                 out.push(0x11);
                 out.extend_from_slice(&(*i as u16).to_be_bytes());
-            } else {
-                out.push(0x13); // bplist ints are 1/2/4 bytes only
+            } else if (0..=0xffff_ffff).contains(i) {
+                out.push(0x12);
                 out.extend_from_slice(&(*i as u32).to_be_bytes());
+            } else {
+                out.push(0x13);
+                out.extend_from_slice(&(*i as i64).to_be_bytes());
             }
         }
         Val::Real(f) => {
