@@ -91,9 +91,12 @@ static void load_goodcfg(void) {
 static void stub_imp(id self, SEL _cmd, id a, id b, id c) { }
 
 // ---- tier force: rewrite any tier arg to 2 (SUBSCRIBER) ----
+static int g_takeover = 0;  // ENV2/ENV3: takeover allowed -> tier forcing on
 static IMP g_orig_setUserTier = NULL, g_orig_setUserTier2 = NULL, g_orig_setUserPrefTier = NULL;
 static id our_force2(id val) {
-    if (!val) return val;
+    // Only force tier=2 when takeover is ALLOWED (ENV2/ENV3). In ENV1
+    // (takeover blocked) the disable flow needs tier→FREE to stick.
+    if (!g_takeover || !val) return val;
     @try {
         if ([val isKindOfClass:[NSNumber class]]) {
             long long n = [(NSNumber *)val longLongValue];
@@ -473,6 +476,7 @@ static void policyblock_init(void) {
     //     takeover off once enabled.
     int takeover = getenv("POLICYBLOCK_ALLOW_TAKEOVER") != NULL;
     int pin = getenv("POLICYBLOCK_PIN_TAKEOVER") != NULL;
+    g_takeover = takeover;
     IMP imp = takeover ? NULL : (IMP)stub_imp;
     int blocked = 0;
     for (unsigned long i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
@@ -480,6 +484,7 @@ static void policyblock_init(void) {
         Method m = class_getInstanceMethod(C, s);
         if (m && !takeover) { method_setImplementation(m, imp); blocked++; }
     }
+    NSLog(@"[policyblock] pin=%d takeover=%d", pin, takeover);
     if (pin && takeover) {
         static const char *removes[] = {
             "removePreferredProxy:apply:",
