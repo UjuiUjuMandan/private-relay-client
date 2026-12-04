@@ -11,11 +11,11 @@ pub const DISK_VERSION: i64 = 24; // macOS 26.6 build expects 24 (27 = macOS 27 
 const URL: &str = "https://mask-api.icloud.com/v6_2/fetchConfigFile";
 
 /// One install run: fetch via relayd's SOCKS listener, verify,
-/// install. `mode` comes from config.toml ([policy].mode): the
-/// payload only matters in allow|pin (off mode tears the divert down
-/// anyway). Returns a log line.
-pub fn run_once(socks_listen: &str, proxy: &str, mode: &str) -> Result<String> {
-    if mode != "allow" && mode != "pin" {
+/// install. `mode` comes from config.toml ([policy].mode); `force`
+/// installs even in off mode (an installed, decodable payload keeps
+/// NSP's spawn loop stable while disabled). Returns a log line.
+pub fn run_once(socks_listen: &str, proxy: &str, mode: &str, force: bool) -> Result<String> {
+    if mode != "allow" && mode != "pin" && !force {
         return Ok(format!("mode={mode}: payload not needed (off mode)"));
     }
     if installed_healthy() {

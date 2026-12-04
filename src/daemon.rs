@@ -31,14 +31,17 @@ pub struct Args {
 }
 
 fn restart_nsp() {
-    // kill+restart in ONE launchd-controlled step. pkill + kickstart
-    // races launchd's own respawn and leaves the NE session wedged
-    // (NSP comes up unable to decode its config → no divert);
-    // `kickstart -k` lets launchd do the full tear-down/re-init.
+    // SIGTERM first (clean NSP exit — it flushes GOOD state and tears
+    // its NE session down properly), then start. `kickstart -k` does
+    // a hard kill that leaves the NE session wedged (spawned NSP
+    // fails its config decode → no divert).
+    let _ = std::process::Command::new("pkill")
+        .args(["-x", "networkserviceproxy"])
+        .status();
+    std::thread::sleep(Duration::from_secs(3));
     let _ = std::process::Command::new("launchctl")
         .args([
             "kickstart",
-            "-k",
             &format!("gui/{}/com.apple.networkserviceproxy", 501),
         ])
         .status();
@@ -64,27 +67,29 @@ fn apply_mode(mode: &str, uid: u32) {
 
 
 /// Make the domain hold a healthy payload for allow|pin mode.
-/// NSP flushes its in-memory prefs on exit — a dying process clobbers
-/// a fresh import (async, lands after `defaults import`). So:
-/// install → restart NSP (its flush re-clobbers) → WAIT for it to
-/// settle → install AGAIN (nothing dies after this) → verify.
+/// NSP flushes its in-memory prefs on exit — anything written before
+/// a dying NSP's flush gets clobbered. Order matters:
+///   1. SIGTERM NSP  → its exit-flush lands (whatever it held)
+///   2. install      → LAST write to the domain; nothing dies after
+///   3. start NSP    → spawn reads the fresh import
 fn ensure_payload(args: &Args, mode: &str) {
     for round in 1..=3 {
-        // pre-install: makes the dying NSP's flush harmless
-        let _ = goodconfig::run_once(&args.socks_listen, &args.gc_proxy, mode);
-        std::thread::sleep(Duration::from_secs(5));
-        restart_nsp();
-        std::thread::sleep(Duration::from_secs(10)); // let it die + flush + respawn
-        // post-install: lands AFTER all exit-flushes
-        match goodconfig::run_once(&args.socks_listen, &args.gc_proxy, mode) {
+        restart_nsp();          // flush + clean exit of the old NSP
+        std::thread::sleep(Duration::from_secs(8));
+        match goodconfig::run_once(&args.socks_listen, &args.gc_proxy, mode, true) {
             Ok(s) => log::info!("goodconfig (round {round}): {s}"),
             Err(e) => log::warn!("goodconfig (round {round}) failed: {e}"),
         }
-        std::thread::sleep(Duration::from_secs(5));
         if goodconfig::installed_healthy() {
             log::info!("goodconfig: payload healthy (round {round})");
+            // the just-started NSP may still have raced the import
+            // (decode-error lines at spawn). One more clean restart
+            // so the running process reads the healthy domain.
+            restart_nsp();
+            std::thread::sleep(Duration::from_secs(5));
             return;
         }
+        std::thread::sleep(Duration::from_secs(10));
     }
     log::warn!("goodconfig: payload still unhealthy after 3 rounds");
 }
@@ -102,9 +107,7 @@ pub fn run(args: Args) -> Result<()> {
     // clobber a fresh import. Flush first, then ensure the payload.
     restart_nsp();
     std::thread::sleep(Duration::from_secs(5));
-    if last == "allow" || last == "pin" {
-        ensure_payload(&args, &last);
-    }
+    ensure_payload(&args, &last);
 
     loop {
         // 1. policy mode watcher (1 s poll — the file is tiny)
@@ -113,18 +116,23 @@ pub fn run(args: Args) -> Result<()> {
             log::info!("daemon: policy mode {last:?} → {m:?}: restart NSP");
             last = m.clone();
             apply_mode(&last, args.uid);
-            // flush the previous NSP's in-memory prefs (it may hold the
-            // region-locked stub) before ensuring the payload
-            restart_nsp();
-            std::thread::sleep(Duration::from_secs(5));
-            if m == "allow" || m == "pin" {
-                ensure_payload(&args, &m);
-            }
+            ensure_payload(&args, &m);
         }
 
-        // 2. goodconfig schedule
+        // 2. self-healing: in allow|pin the payload must stay healthy
+        // (NSP overwrites it with the region-locked stub when it
+        // chews through a disable cycle). Cheap check every loop.
+        if (last == "allow" || last == "pin")
+            && !goodconfig::installed_healthy()
+        {
+            log::info!("daemon: payload unhealthy in {last} mode — ensure");
+            ensure_payload(&args, &last);
+            next = Some(std::time::Instant::now() + args.interval);
+        }
+
+        // 3. goodconfig schedule (fresh config fetch)
         if next_due(&mut next, args.interval) {
-            match goodconfig::run_once(&args.socks_listen, &args.gc_proxy, &last) {
+            match goodconfig::run_once(&args.socks_listen, &args.gc_proxy, &last, false) {
                 Ok(s) => log::info!("goodconfig: {s}"),
                 Err(e) => log::warn!("goodconfig failed: {e}"),
             }
