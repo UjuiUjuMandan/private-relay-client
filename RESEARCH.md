@@ -1303,3 +1303,12 @@ setBaaParameters 0x1bff02640, setAuthInfo 0x1bff02708, setTokenInfo
 0x1bff08c68. pat.js updated; arms cleanly on the live process. The
 Akamai PAT mint fires on the next token refresh cycle (≤1h TTL) —
 hooks are attached and will capture it into /tmp/patcap.log.
+
+**Capture-session ops note:** the lldb h3-hook set (bphook2.dumpENC)
+caused EXC_BAD_ACCESS in NSP (raw-memory read of a dead buffer) and
+took the process down; do NOT attach llcmds2.txt to a long-lived NSP —
+the frida PAT hooks alone are the stable channel. Runner must be root
+(frida attach + NSP); supervised wrapper `/tmp/patwrap.sh` (service
+`akamai-pat`) keeps exactly one root runner attached to the current
+NSP pid and re-arms on respawn. Akitain PAT mint = at agent-init when
+Akamai-only PreferredPaths are active (guard payload good.plist).
