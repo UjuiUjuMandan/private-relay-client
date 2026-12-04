@@ -157,7 +157,7 @@ fn build_pool(
                 rpk: true,
                 tls_pin: config::pin_spki(srv).ok().flatten(),
                 quic: true,
-                connect_udp: true,
+                connect_udp: false, // requires a live PrivacyPass device PAT (§25); plain CONNECT works today
                 // §25: CONNECT-UDP — egress edge+port live in :path.
                 connect_target: Some(exit_edge_host(servers, &exit)),
                 ..Default::default()
