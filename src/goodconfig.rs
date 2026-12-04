@@ -160,7 +160,11 @@ fn tier_count(cfg: &[u8]) -> Result<usize> {
 
 /// Healthy = NSPConfiguration installed with a real config blob,
 /// UserTier == 2, >=1 tier-2 policy in the blob.
-fn installed_healthy() -> bool {
+/// True when the domain holds a decodable payload with tier=2 and a
+/// real (>1000 B) config blob. Used by the daemon to verify an install
+/// actually stuck (NSP flushes its own prefs on exit and can clobber a
+/// fresh import).
+pub fn installed_healthy() -> bool {
     let out = match Command::new("defaults").args(["export", DOMAIN, "-"]).output() {
         Ok(o) if o.status.success() => o.stdout,
         _ => return false,

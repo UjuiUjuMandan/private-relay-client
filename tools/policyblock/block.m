@@ -489,14 +489,20 @@ static void policyblock_init(void) {
     int takeover = (mode && (strcmp(mode, "allow") == 0 || strcmp(mode, "pin") == 0));
     int pin = (mode && strcmp(mode, "pin") == 0);
     g_takeover = takeover;
-    IMP imp = takeover ? NULL : (IMP)stub_imp;
+    // Installer stubs: ONLY in pin mode (where the remove* paths are
+    // also stubbed, so NSP's bookkeeping stays consistent). In off
+    // mode the installers MUST pass through: NSP's disable flow goes
+    // through the same methods, and stubbing them wedges the NE
+    // provider (routes stuck → no network until NSP is restarted).
+    // Off mode relies on the tier→FREE force alone: NSP reports
+    // Disabled and never enables.
     int blocked = 0;
-    for (unsigned long i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
-        SEL s = sel_registerName(sels[i]);
-        Method m = class_getInstanceMethod(C, s);
-        if (m && !takeover) { method_setImplementation(m, imp); blocked++; }
-    }
     if (pin) {
+        for (unsigned long i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
+            SEL s = sel_registerName(sels[i]);
+            Method m = class_getInstanceMethod(C, s);
+            if (m) { method_setImplementation(m, (IMP)stub_imp); blocked++; }
+        }
         static const char *removes[] = {
             "removePreferredProxy:apply:",
             "removeObliviousProxyAgent:forHostname:apply:",
