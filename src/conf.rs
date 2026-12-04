@@ -38,6 +38,20 @@ pub struct Daemon {
     pub uid: u32,
     #[serde(default)]
     pub policy: Policy,
+    /// fetch route for the goodconfig config download. Empty/absent =
+    /// through relayd's own SOCKS listener (the relay itself);
+    /// otherwise a proxy URL/host:port passed to curl --socks5-hostname
+    /// (e.g. "socks5h://127.0.0.1:1681") — useful on first boot when
+    /// the relay itself is not up yet.
+    #[serde(default)]
+    pub goodconfig: Goodconfig,
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct Goodconfig {
+    /// empty = relayd's own listener
+    #[serde(default)]
+    pub proxy: String,
 }
 
 fn default_mode() -> String { "off".into() }

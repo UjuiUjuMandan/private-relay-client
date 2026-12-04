@@ -427,6 +427,7 @@ async fn run_daemon(a: DaemonArgs) -> Result<()> {
     let dargs = daemon::Args {
         conf_file: a.conf.clone(),
         socks_listen: c.listen.clone(),
+        gc_proxy: c.goodconfig.proxy.clone(),
         interval: std::time::Duration::from_secs(c.interval),
         uid: c.uid,
     };

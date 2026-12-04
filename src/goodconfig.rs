@@ -14,14 +14,28 @@ const URL: &str = "https://mask-api.icloud.com/v6_2/fetchConfigFile";
 /// install. `mode` comes from config.toml ([policy].mode): the
 /// payload only matters in allow|pin (off mode tears the divert down
 /// anyway). Returns a log line.
-pub fn run_once(socks_listen: &str, mode: &str) -> Result<String> {
+pub fn run_once(socks_listen: &str, proxy: &str, mode: &str) -> Result<String> {
     if mode != "allow" && mode != "pin" {
         return Ok(format!("mode={mode}: payload not needed (off mode)"));
     }
     if installed_healthy() {
         return Ok("payload healthy, nothing to do".into());
     }
-    let body = fetch(socks_listen)?;
+    let via = if proxy.is_empty() { socks_listen } else { proxy };
+    let route = if proxy.is_empty() { "own listener" } else { "external proxy" };
+    let body = match fetch(via) {
+        Ok(b) => {
+            log::info!("goodconfig: fetched via {route}");
+            b
+        }
+        Err(e) if !proxy.is_empty() => {
+            log::warn!("goodconfig: external proxy failed ({e}); retrying via own listener");
+            let b = fetch(socks_listen)?;
+            log::info!("goodconfig: fetched via own listener (fallback)");
+            b
+        }
+        Err(e) => return Err(e),
+    };
     let ok = split(&body)?;
     let n = tier_count(&ok.cfg)?;
     if n < 1 {

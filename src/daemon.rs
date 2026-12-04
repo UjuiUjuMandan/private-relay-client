@@ -22,6 +22,8 @@ pub struct Args {
     pub conf_file: String,
     /// relayd's own SOCKS5 listener, for the goodconfig fetch route
     pub socks_listen: String,
+    /// optional external proxy for the goodconfig fetch ("" = own listener)
+    pub gc_proxy: String,
     /// goodconfig install period
     pub interval: Duration,
     /// uid of the GUI session that owns NSP (501)
@@ -83,7 +85,7 @@ pub fn run(args: Args) -> Result<()> {
 
         // 2. goodconfig schedule
         if next_due(&mut next, args.interval) {
-            match goodconfig::run_once(&args.socks_listen, &last) {
+            match goodconfig::run_once(&args.socks_listen, &args.gc_proxy, &last) {
                 Ok(s) => log::info!("goodconfig: {s}"),
                 Err(e) => log::warn!("goodconfig failed: {e}"),
             }

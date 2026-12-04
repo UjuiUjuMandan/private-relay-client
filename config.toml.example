@@ -14,3 +14,9 @@ refresh  = 21600  # token bundle refresh, seconds (0 = off)
 [policy]
 mode  = "pin"      # off | allow | pin
 dylib = "tools/policyblock/policyblock.dylib"
+
+# Route for the goodconfig config download (optional).
+# Empty/absent = through relayd's own SOCKS listener (the relay itself).
+# Set a proxy for first-boot bootstrap when the relay isn't up yet:
+# [goodconfig]
+# proxy = "socks5h://127.0.0.1:1681"
