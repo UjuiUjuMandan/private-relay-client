@@ -1,6 +1,6 @@
 # relayd daemon config — the single source of truth for the launchd
 # job. Mode changes: edit [policy] mode, the daemon picks it up
-# (mtime poll) and restarts NSP.
+# (poll) and restarts NSP.
 
 listen  = "127.0.0.1:18083"
 config  = "servers.json"          # Apple's signed edge list

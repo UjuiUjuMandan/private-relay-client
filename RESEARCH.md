@@ -1,15 +1,19 @@
-# iCloud Private Relay (iPR) reverse-engineering notes
+# iCloud Private Relay (iPR) — protocol notes
 
-Goal: unofficial iPR client (MASQUE), like `usque` (WARP) and `firefox-vpn-client` (Firefox VPN).
-Verified live on this machine (macOS 27.2, arm64) unless noted. Primary sources:
-- Live probing: config fetch, TLS/QUIC probes, dyld shared cache strings.
-- `/System/Library/PrivateFrameworks/NetworkServiceProxy.framework` (in dyld cache) + `/usr/libexec/networkserviceproxy` strings.
-- HPI paper "Privacy Promises Unmasked" (Kiesel & Classen, MobiHoc 2025) — artifact withheld, paper has protocol detail.
-- [tdrkDev/PrivateRelayFix](https://github.com/tdrkDev/PrivateRelayFix)
-  FINDINGS.md (region gating, endpoint inventory) — its good-config defaults
-  snapshot mechanism is what kept a working config alive during this study.
-- net4people/bbs#87 + gfw.report (QUIC/TLS observations).
-- Apple "iCloud Private Relay Overview" (2021) + "Prepare your network" docs.
+Reverse-engineering notes for an unofficial iPR client (MASQUE) — the iPR
+sibling of [`usque`](https://github.com/Diniboy1123/usque) (Cloudflare WARP)
+and [`firefox-vpn-client`](https://github.com/UjuiUjuMandan/firefox-vpn-client)
+(Firefox VPN). Facts marked **verified live** were measured on this machine
+(macOS 26.6, arm64) unless noted.
+
+Sources: live probing (config fetch, TLS/QUIC probes, dyld shared-cache
+strings), `NetworkServiceProxy.framework` + `/usr/libexec/networkserviceproxy`
+strings, Kiesel & Classen *"Privacy Promises Unmasked"* (MobiHoc '25,
+[doi:10.1145/3704413.3764416](https://doi.org/10.1145/3704413.3764416) —
+architecture independently confirmed),
+[tdrkDev/PrivateRelayFix](https://github.com/tdrkDev/PrivateRelayFix)
+FINDINGS.md, net4people/bbs#87 + gfw.report, Apple's own docs.
+
 
 ## 1. Endpoints (live-verified + daemon strings)
 
@@ -128,7 +132,41 @@ Off-device strategy (two phases):
   `vcg0`, `vcfc`, `ucfv`); Akamai has per-geohash egress hostnames
   (`q1.de-cet.gh-g.v1.akaquill.net`).
 
-## 5. Live observations on this machine
+---
+
+# Part II — The macOS side: keychain, NSP internals, redemption
+
+## 5. Client architecture (final shape)
+
+`relayd` (Rust, `src/`) — one daemon, one launchd job:
+
+```
+src/socks.rs       SOCKS5 front-end (CONNECT + UDP ASSOCIATE)
+src/masque.rs      MASQUE dialer: h2 TCP + h3/QUIC, single-hop and
+                   chained two-hop (Apple ingress → CDN egress)
+src/tls.rs         RFC 7250 RPK TLS + vendored-rustls ClientHello mimicry
+src/tokens.rs      token bundle (tokens/bundle.json)
+src/config.rs      servers.json (vendor edges + RPK pins)
+src/daemon.rs      policy watcher ([policy].mode) + goodconfig schedule
+src/goodconfig.rs  config fetch → ECDSA verify → install (own-SOCKS route)
+src/payload.rs     NSPConfiguration/NSPSignatureInfo archive builder
+src/bplist.rs      binary-plist reader/writer (roundtrip-verified)
+src/conf.rs        config.toml
+```
+
+Token store decode (python, working): hex → bplist → NSPToken{tokenArray, expiration}
+→ blob = `ver‖keyID(32)‖msg(32)‖sig(256)` (CF) / `0x0002‖keyID(32)‖…‖sig(256)` (Apple).
+
+Milestones:
+1. ✅ fetch+verify+dump config
+2. ✅ RPK TLS to ingress + egress
+3. ✅ h2 frames to ingress (401 flow understood)
+4. ✅ NSPToken decode from Keychain
+5. ✅ redemption header format (§8)
+6. ✅ two-hop tunnel + SOCKS5 front
+7. ✅ daemon mode: policy watcher + goodconfig installer
+
+## 6. The macOS side: keychain, NSP internals, framing
 
 ### Tokens extracted from Keychain
 
@@ -317,28 +355,7 @@ Client TLS/QUIC stack must support RFC 7250 RPK client-side + custom pin verify:
 3. H3/QUIC: aioquic can't RPK; use Rust `quinn`+boring fork or capture NSP's own H3 via
    network extension-less sniff on this Mac for parameters (cipher/ALPN/groups).
 
-## 6. Client architecture (Rust-first; see "Stack implication")
-
-```
-cmd/iprc/            entry, local SOCKS5/HTTP proxy
-internal/config/     fetch + verify + parse wrapper/config protobuf   [python POC done]
-internal/token/      NSPToken keychain decode [done], redemption header [BLOCKED: format unknown]
-internal/masque/     RPK TLS (boringssl) + h2/h3 extended CONNECT, two-hop tunnel
-internal/l4proxy/    local listener → tunnel mapping (usque pattern)
-```
-
-Token store decode (python, working): hex → bplist → NSPToken{tokenArray, expiration}
-→ blob = `ver‖keyID(32)‖msg(32)‖sig(256)` (CF) / `0x0002‖keyID(32)‖…‖sig(256)` (Apple).
-
-Milestones:
-1. ✅ fetch+verify+dump config
-2. ✅ RPK TLS to ingress + egress
-3. ✅ h2 frames to ingress (401 flow understood)
-4. ✅ NSPToken decode from Keychain (needs 1-time user-approved prompts)
-5. ⏳ redemption header format (SIP-off Frida capture OR CFNetwork disasm)
-6. ⏳ two-hop tunnel + SOCKS5 front
-
-## 7. Root attach + what we know for sure
+## 7. Root-attached captures: the authenticated mint request
 
 ### Captured (ground truth)
 - NSP's **authenticated `fetchAuthTokens` POST** (h2 via libapple_nghttp2, captured via
@@ -388,7 +405,7 @@ Milestones:
   thid_should_crash=0 tss_should_crash=0`; sudoers `99-temp` NOPASSWD for `v`
   (remove when done).
 
-## 8. 🎉 REDEMPTION FORMAT — CAPTURED FROM LIVE TRAFFIC
+## 8. Redemption format — captured from live traffic
 
 Method: **lldb attach to the WebKit.Networking helper** (frida can't attach to this
 XPC helper — `ProcessNotResponding` even as root + amfi off — but lldb can!). Breakpoints:
@@ -444,7 +461,7 @@ Remaining unknowns for full parity: exact geohash selection (4-char prefix of
 ingress-provided value), QPACK dynamic-table policy (Apple uses static+huffman only),
 token usage feedback endpoint.
 
-## 9. Fallback path decoded + first 200 tunnel
+## 9. Fallback path decoded; first 200 tunnel
 
 ### nft blocks (router, applied)
 - `udp dport 443 → 17.248.0.0/16 + 2620:149::/32` (Apple ingress h3)
@@ -525,7 +542,7 @@ A minimal client can implement ONLY the Fastly/CF single-hop path (one CONNECT, 
 token header) — the two-hop Apple-ingress route is optional. Document the privacy
 difference: single-hop = CDN sees client IP; two-hop = only Apple sees it.
 
-## 10. h2 fallback fully decoded + own client end-to-end success
+## 10. h2 fallback fully decoded; own client end-to-end
 
 ### Why earlier hooks missed the h2 path
 Network.framework embeds its OWN private nghttp2 (local statics: send_callback,
@@ -589,7 +606,12 @@ proxy limitation.
   h3 RPK later). SOCKS5 front → per-origin CONNECT on pooled h2 session(s).
 - Full JWT recapture still pending (self-minting path).
 
-## 11. Login chain investigation
+
+---
+
+# Part III — Mint chain, token capture, policyblock
+
+## 11. Login chain: GrandSlam/anisette boundary
 
 ### What NSP logs revealed
 - `authentication type BAA_ANISETTE` — fetchAuthTokens auth = anisette-based BAA,
@@ -763,12 +785,12 @@ Our probe matrix now complete:
   authType=1 w/ fresh blinded msgs: N/A (f2 sig binds to body content — proven by G-test)
 ⇒ FINAL: token issuance REQUIRES the Secure-Enclave BAA signature (authType=1) or mTLS
 client cert (TOKEN path). Pure-Go login+mint is cryptographically impossible without
-Apple hardware. The Go client ships bearer-token mode (companion export) — same
-architecture as Kiesel/Classen MobiHoc'25. internal/login/ keeps RSABSSA+PSS (used for
+Apple hardware. Any client can ship bearer-token mode (companion export) — same
+architecture as Kiesel/Classen MobiHoc'25. the mint chain uses RSABSSA+PSS (Python: tools/mint_tokens.py;
 token verification and future vendor-agnostic blinding tests).
 
-### Go RSABSSA core validated (internal/login)
-- `internal/login/rsabssa.go`: RFC 9474 Blind/Finalize (Prepare(rand32||msg),
+### RSABSSA + PSS validated
+- validated against RFC 9474 test vectors: Blind/Finalize (Prepare(rand32||msg),
   PSS + PSSZERO, SHA-384); `pss.go`: dependency-free PSS verify + SPKI parse.
 - Tests: RFC 9474 A.2 vector (4096-bit, PSSZERO) — encoded_msg reproduced
   byte-exact, Finalize(sig) matches RFC sig; round-trip Blind→issuer(z^d)→
@@ -776,7 +798,7 @@ token verification and future vendor-agnostic blinding tests).
 - Gotcha fixed: emBits = modBits-1 (RFC 8017), NOT modBits (top bit must be
   cleared); emsaPSSEncode takes pre-hashed mHash.
 
-## 12. Token capture from live NSP + Go client end-to-end success
+## 12. Token capture from live NSP; client end-to-end
 
 ### Capture method (durable: tools/hooks/token_xpc.js + token_xpc.py)
 Hook `xpc_data_create` inside networkserviceproxy, filter len 321/354 → the
@@ -805,7 +827,7 @@ prefix, e.g. Akamai n_prefix d0910004… → d0903328….)
 
 ### Token portability (confirms Kiesel/Classen)
 Captured tokens had ALREADY been spent by NSP's own (closed) h3 sessions and
-still validated in a fresh h2 session from the Go client on another host —
+still validated in a fresh h2 session from a client on another host —
 tokens are bearer credentials, portable across sessions/processes/OSes.
 
 ### relayd fixes landed
@@ -824,10 +846,10 @@ tokens are bearer credentials, portable across sessions/processes/OSes.
     different handshake (h3-only? HTTP/1.1?) — Fastly 2495 works, not blocking
   - CloudFlare cp4:443 TLS EOF — same class of issue
 
-## 13. Policyblock: takeover-free minting + flow-independent capture
+## 13. Policyblock: takeover-free minting + capture
 
 ### Goal
-User wants iPR usable ONLY by the Go client — no DNS/Safari/HTTP takeover.
+Goal: iPR usable ONLY by the relayd client — no DNS/Safari/HTTP takeover.
 Since "service Active" == "kernel divert policies installed" in stock NSP, the
 policyblock dylib splits them.
 
@@ -875,7 +897,13 @@ policyblock dylib splits them.
   session-scoped (cleared at logout/reboot — re-run:
   launchctl setenv DYLD_INSERT_LIBRARIES <path>).
 
-## 14. Native client hello captured — rotating SNI discovered
+
+---
+
+# Part IV — The Rust data plane: build-out and matrix
+
+
+## 14. Native client hello; rotating SNI
 
 Capture: native client session right after NSP respawn (toggle On), en0,
 `/tmp/native.pcap`. The active native data path is **TCP/443 h2 fallback to the
@@ -914,7 +942,7 @@ Native hello capture + PCAP: `/tmp/native.pcap`, `/tmp/native2.pcap`;
 dissection commands in this section. ClientHello (native) also decoded:
 ciphers GREASE-first; SNI see above; `session_id` 32B random.
 
-## 15. Root cause + Rust data plane works
+## 15. Rust data plane working (the 3-byte stream-id bug)
 
 **The "TLS fingerprint gate" was our own bug.** The vendored-framing Writer
 slice `sid.to_be_bytes()[1..4]` emitted a **3-byte stream id** — every h2
@@ -925,7 +953,7 @@ frame we sent was one byte short, so every edge parsed our frames shifted
 |---|---|
 | Fastly `us-pst.exp.fastly-masque.net:2495` | **CONNECT 200 + real origin content, repeatable** (example.com:80 HTML; :443 inner TLS + GET via google.com) |
 | Cloudflare `cp4` (RPK, wired per-vendor) | **CONNECT 200 + real content, repeatable** |
-| Akamai `q1.us-pst.gh-g.v1.akaquill.net:443` | **CONNECT 200 + real content (1 of 3 attempts)** — edge state flaky; the Go client EOFs 2/2 at the same time, so not a rustls issue |
+| Akamai `q1.us-pst.gh-g.v1.akaquill.net:443` | **CONNECT 200 + real content (1 of 3 attempts)** — edge state flaky; the archived Go client EOFed 2/2 at the same time, so not a rustls issue |
 | Apple ingress (mask.icloud.com/mask-h2) | TLS/RPK completes; h2 needs the **rotating per-session SNI** (§14) — source not yet extracted (not in unified-log dumps; OHTTP-wrapped or computed) |
 
 Also: hello mimicry is gated behind `RUSTLS_GO_HELLO` (set only for edge
@@ -933,7 +961,7 @@ dials) so inner TLS to real origins uses the vanilla rustls hello;
 `TUNNEL_DUMP` hex-logs the tunnel byte streams; `FLIGHT_DUMP` dumps the
 plaintext h2 flight from the vendored rustls Writer.
 
-## 16. SOCKS5 greeting bug
+## 16. SOCKS5 greeting bug (diagnosis method)
 
 **The `relayd socks` "hang" was a protocol bug, not a runtime/tokio issue.**
 `handle_client` read the VER byte then sized the methods buffer as
@@ -948,7 +976,7 @@ byte, then `vec![0u8; nm[0]]`. Verified: greeting reply `05 00`, curl
 `--socks5-hostname` through the tunnel → HTTP 200 on example.com and
 google.com (Fastly entry, real content, ~1.4-1.9 s).
 
-## 17. Apple ingress: rotating SNI now emitted from boring
+## 17. Rotating SNI emitted from boringssl
 
 **SNI override from boring works.** The boring SNI *callback* never runs on
 the client side (BoringSSL invokes `servername_callback` only in the SERVER
@@ -980,12 +1008,12 @@ bundle. So token/session state on that entry (which token store Apple maps
 to the native ingress, and what per-session state the SETTINGS/ACK exchange
 requires) is the open variable, not TLS.
 
-## 18. Two-hop tunnel works from Rust — Apple ingress via h3/QUIC
+## 18. Two-hop tunnel: Apple ingress via h3/QUIC
 
 **The Apple ingress is h3/QUIC-only, and RPK-requesting is mandatory.** The
 400/401 blackholes came from the WRONG transport: the TCP/443 gateway at
 17.248.195.29 answers CONNECT with `AppleHttpServer` 400s (it is not the
-relay ingress), while `mask.icloud.com:443` is h3-only (the Go client's
+relay ingress), while `mask.icloud.com:443` is h3-only (the earlier Go prototype's
 quic handshake CRYPTO_ERROR 0x128 also gets past it but was the wrong
 layer). Proven path (examples/quinn_h3.rs):
 
@@ -1000,7 +1028,7 @@ layer). Proven path (examples/quinn_h3.rs):
    Apple PAT, PrivateToken)** to `https://<egress-edge>` → **STATUS 200**
    with `proxy-status: PrivacyProxy; next-hop="<egress IP>:2495"`. Both
    auth headers together → **401 proxy_internal_response**; zero → 401.
-   The Go client's two-auth-header-on-CONNECT design was wrong for this
+   The Go prototype's two-auth-header-on-CONNECT design was wrong for this
    ingress — the EXIT vendor token belongs on the chained egress hop.
 4. Sending an origin's inner TLS ClientHello on the bidirectional tunnel →
    **TLS ServerHello flight (1315 B) comes back through the relay**: Rust →
@@ -1012,7 +1040,7 @@ sig_algs ONLY ecdsa_secp256r1_sha256 (0002 0403), **ext 20
 server_certificate_type = 0x02 (RPK)** — RFC 7250 rpk offer. Our rustls
 RPK hello is accepted as-is (no fingerprint gate on this ingress so far).
 
-## 19. h2/h3 transport matrix — all cells exercised
+## 19. Transport matrix (all cells exercised)
 
 Both transports wired into the client: `--h3` on `test`/`socks` dials the
 edge over QUIC (quinn + vendored-rustls RPK verifier, ALPN h3, **8-byte
@@ -1028,7 +1056,7 @@ path. Apple entries chain: h3 CONNECT to the ingress with uri = exit edge
 | Fastly→Fastly, **h3** (UDP 2495) | ✖ edge closes the connection on any CONNECT (H3_GENERAL_PROTOCOL_ERROR) with any token — Fastly's h3 dataplane exists (QUIC handshake OK) but doesn't serve CONNECT to us |
 | CloudFlare→CloudFlare, **h2** (TCP 443) | ✅ 200, repeatable |
 | CloudFlare→CloudFlare, **h3** (UDP 443) | ✅✅ 200 + `proxy-status: Cloudflare-Proxy; next-hop=…` + real origin flight, repeatable (probe AND `relayd --h3`) |
-| Akamai→Akamai, **h2** | ~ flaky edge: sporadically answers (1/6, 1/3 windows) then refuses bursts (0/10); Go client EOFs identically (read frame: EOF) |
+| Akamai→Akamai, **h2** | ~ flaky edge: sporadically answers (1/6, 1/3 windows) then refuses bursts (0/10); the archived Go client EOFed identically (read frame: EOF) |
 | Akamai→Akamai, **h3** (UDP 443) | ✖ QUIC handshake OK (8-B DCID) but CONNECT always 400 (any token/authority variant tried) |
 | Apple→Fastly, **h3** entry | ✅ 200 + next-hop fastly:2495 + real origin flight (h3 ingress → masque-h2 egress → origin TLS) |
 | Apple→CF, **h3** entry | ⚠ CONNECT 200 + next-hop CF:443, but the raw pipe hits CF's TLS:443 (masque at CF is QUIC-only) → inner hello `eof`; structurally unsupported this way |
@@ -1039,7 +1067,7 @@ Edges' QUIC listeners (QUIC handshake with 8-B DCID, verified): Fastly :2495
 + :443, CF cp4 :443, Akamai q1 :443 (multi-IP; staging IP set = wrong SNI →
 handshake failure 112), Apple mask :443.
 
-## 20. Fixing the ✖ cells
+## 20. Ruling out client-side causes for the ✖ cells
 
 **Apple→CF FIXED (6/6 repeatable).** Root cause: the chained TLS hop to the
 egress edge used the Go-mimicry (non-RPK) hello; **CF's masque edges require
@@ -1068,7 +1096,7 @@ only — CDN isolation (router firewall) is the planned next lever.
 Rust chained, Go; all resolved IPs pinned; h2 = silent TCP close after
 SETTINGS/WINDOW_UPDATE ack, h3 = CONNECT 400). Other windows answered 200
 with the SAME code and token keyID — pure edge-side state. Retry when the edge heals (the
-Go client is the canary: when `--entry Akamai` answers again, the Rust
+The archived Go client was the canary: when `--entry Akamai` answers again, the Rust
 cells will too, byte-for-byte the same flow). Passive evidence only; CDN
 isolation on the router (nft) is the next lever.
 
@@ -1093,7 +1121,7 @@ is an edge-side h3 request-path gate/defect, not an encoding issue (control
 nothing). Akamai h2's silent close and h3's 400 both appeared at the same
 boundary — one edge state, two transports.
 
-## 21. Router CDN-isolation experiment (planned)
+## 21. Router CDN-isolation experiment
 
 A staging router firewall file exists (local copy in the session notes,
 NOT in the repo) with four commented "modes" for forcing the native client
@@ -1110,7 +1138,7 @@ stream for the header shapes per forced entry.
 | ISOLATE-CLOUDFLARE | drop Apple+Fastly UDP (keep CF+Akamai) | CF vs Akamai comparison |
 | ISOLATE-APPLE | drop Fastly+CF+Akamai UDP (keep Apple) | Apple-h3-only baseline |
 
-## 22. Router isolation live — native edge ladder captured (corrected)
+## 22. Router isolation: the native edge ladder
 
 **Caveat first:** the §22-as-first-written conclusion ("mask-only, no
 fallback") was taken while the policy-block dylib was still armed on NSP —
@@ -1147,7 +1175,7 @@ server-driven egress hops. (The earlier "Akamai/Fastly/CF are never dialed
 by NSP" statements are retracted.) The Rust client's per-vendor entries
 mirror this topology.
 
-## 24. Matrix re-review (next day) + dual-stack dial fix
+## 23. Matrix re-review + dual-stack dial fix
 
 Re-ran all 12 cells. Two fixes landed:
 
@@ -1169,11 +1197,11 @@ Apple→Fastly and Apple→CF are back to 200 immediately.
 | Apple→Akamai | ✖ chained to the same refusing Akamai edge state |
 
 All three ✖/⚠ are edge-side: our bytes are accepted at the transport layer
-and refused at the relay layer. Watching canary: the Go client fails
+and refused at the relay layer. The archived Go client was the canary: it fails
 identically, so any change must come from Akamai's side (token key roll /
 edge state), not from our stack.
 
-## 25. How the real NSP sends requests — captured verbatim
+## 24. The real NSP request shape (captured verbatim)
 
 Frida hooks (`nw_http3_stream_send_fields` + `lsqpack_enc_enc_str`) on NSP
 with the privacy-block dylib attached (capture-only; the dylib's "blocked
@@ -1251,7 +1279,12 @@ the enc_str names, so the exact VALUES (`proxy-quic-forwarding`,
 live window. Until then the §25 shapes stand; all client work that the
 current credentials allow is implemented (§24/§25).
 
-## 26. Region-lock bypass on macOS 26.6 (working end-to-end)
+
+---
+
+# Part V — Region-lock bypass and operational lessons
+
+## 25. Region-lock bypass on macOS 26.6 (working end-to-end)
 
 Machine boots to "Subscriber Unsupported Region" (direct CN IP). Full
 bypass chain, all verified live:
@@ -1280,10 +1313,10 @@ bypass chain, all verified live:
    no longer post it.
 5. **DYLD env after reboot**: `launchctl asuser 501 setenv` fails from
    an SSH bootstrap ("Could not switch to audit session"). Working
-   mechanism: a user LaunchAgent (`local.pb.envset`) that runs
-   `launchctl setenv` at load — the agent runs inside the GUI launchd,
-   so NSP's job inherits DYLD_INSERT_LIBRARIES +
-   POLICYBLOCK_ALLOW_TAKEOVER at spawn.
+   mechanism: a user LaunchAgent (the relayd daemon — itself a gui-session
+   launchd job — applies `DYLD_INSERT_LIBRARIES` + `POLICY` via
+   `launchctl setenv` at startup and restarts NSP, whose job inherits
+   both at spawn.
 6. **Status**: `Setting service status Active`, tier=2,
    tier2Policies=19, divert live (curl egress = relay CF exit PHX).
 
@@ -1315,18 +1348,21 @@ Akamai-only PreferredPaths are active (guard payload good.plist).
 
 **Mode switching (off/allow/pin):** the takeover mode is decided in the
 dylib constructor from env vars, which only exist at process spawn →
-**NSP must be restarted after every mode change**. env.sh now does the
-full sequence: write mode file → kick `gui/501/local.pb.envset` (runs
-env.sh inside the GUI domain — `launchctl setenv` from an SSH shell
-lands in the WRONG launchd) → restart NSP. Debug lesson: two builds
-silently failed (undeclared `g_takeover` after the revert) and left the
-old binary in place — ALWAYS check clang's exit status, and verify the
-constructor log line (`blocked N installers` / `pin=N takeover=N`)
+**NSP must be restarted after every mode change**: the takeover mode is
+decided in the dylib constructor from env vars, which only exist at
+process spawn. The relayd daemon owns the sequence: read
+`[policy].mode` from config.toml → apply `POLICY` + `DYLD_INSERT_LIBRARIES`
+via `launchctl setenv` (it runs as a gui-session launchd job, so its
+launchctl lands in the domain that owns NSP — an SSH shell's
+`launchctl setenv` lands in the WRONG launchd) → restart NSP. Debug
+lesson: two builds silently failed (undeclared `g_takeover` after a
+revert) and left the old binary in place — ALWAYS check clang's exit
+status, and verify the constructor log line (`mode=… takeover=N pin=N`)
 matches the expected mode before blaming NSP.
 
-**ENV1 auto-off (reverse of pin):** off mode now forces UserTier to
-FREE (1) — the mirror of ENV2/3's tier=2 force. NSP then reports
+**off auto-disables (reverse of pin):** off mode forces UserTier to
+FREE (1) — the mirror of allow/pin's tier=2 force. NSP then reports
 Disabled, the divert tears down on its own, and any toggle-on flips
-straight back off (user-confirmed: "toggle is now always off").
-Implementation: `our_force2` branches on `g_takeover` — ENV1 forces 1
-(`force1` log line), ENV2/3 force 2 (`force2`).
+straight back off. Implementation: `our_force2` branches on
+`g_takeover` — off forces 1, allow/pin force 2 (`TIERF force1/force2`
+log lines).
