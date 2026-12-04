@@ -1,4 +1,4 @@
-//! relayd.toml — the daemon's single config file. Replaces CLI-flag
+//! config.toml — the daemon's single config file. Replaces CLI-flag
 //! piles and the tools/policyblock/mode file (which stays as a
 //! written mirror for `cat` introspection and the manual env.sh).
 

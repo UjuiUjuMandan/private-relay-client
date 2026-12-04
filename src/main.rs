@@ -76,9 +76,9 @@ enum Cmd {
         bundle: String,
     },
     /// Single launchd job: SOCKS5 + policyblock watcher + goodconfig
-    /// loop. Config: relayd.toml (listen, vendor, [policy].mode...).
+    /// loop. Config: config.toml (listen, vendor, [policy].mode...).
     Daemon {
-        #[arg(long, default_value = "relayd.toml")]
+        #[arg(long, default_value = "config.toml")]
         conf: String,
         #[arg(short, long)]
         verbose: bool,

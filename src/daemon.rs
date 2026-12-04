@@ -2,7 +2,7 @@
 //! = socks proxy + two loops (replaces local.pb.envset +
 //! local.goodconfig, both deleted):
 //!
-//!   1. policy loop — watches relayd.toml ([policy].mode is the live
+//!   1. policy loop — watches config.toml ([policy].mode is the live
 //!      config); on change applies POLICY=<mode> +
 //!      DYLD_INSERT_LIBRARIES with `launchctl setenv` (lands in the
 //!      GUI domain — this daemon IS a gui/501 job, so its launchctl
@@ -18,7 +18,7 @@ use anyhow::Result;
 use crate::goodconfig;
 
 pub struct Args {
-    /// relayd.toml path (watched — [policy].mode is the live config)
+    /// config.toml path (watched — [policy].mode is the live config)
     pub conf_file: String,
     /// relayd's own SOCKS5 listener, for the goodconfig fetch route
     pub socks_listen: String,
@@ -92,7 +92,7 @@ pub fn run(args: Args) -> Result<()> {
     }
 }
 
-/// Current policyblock mode from relayd.toml ([policy].mode).
+/// Current policyblock mode from config.toml ([policy].mode).
 fn read_mode(path: &str) -> String {
     crate::conf::Daemon::load(path)
         .map(|c| c.policy.mode.trim().to_string())

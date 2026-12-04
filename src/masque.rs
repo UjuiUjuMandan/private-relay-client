@@ -1162,26 +1162,10 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
         g.generate_cid()
     }));
 
-    // resolve the edge (mask-style names resolve to fake-IPs; dial real IPs)
-    let mut addrs: Vec<std::net::SocketAddr> =
+    // resolve the edge; fake-IP answers (any resolver-side mapping) are
+    // skipped — dial only real addresses
+    let addrs: Vec<std::net::SocketAddr> =
         tokio::net::lookup_host(&o.host).await?.collect();
-    if addrs.iter().all(|a| a.ip().to_string().starts_with("6.0.")) {
-        // phantomsocks fake-IP; resolve via Alibaba DoH (real answer, no NX wrinkle)
-        let host = host_of(&o.host);
-        let url = format!("https://223.5.5.5/resolve?name={host}&type=A");
-        if let Ok(body) = reqwest_no_tls_json(&url).await {
-            if let Some(answers) = body.get("Answer").and_then(|v| v.as_array()) {
-                for a in answers {
-                    if let Some(ip) = a.get("data").and_then(|v| v.as_str()) {
-                        if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
-                            let port = o.host.rsplit_once(':').map(|x| x.1).and_then(|p| p.parse::<u16>().ok()).unwrap_or(443);
-                            addrs.push(std::net::SocketAddr::new(std::net::IpAddr::V4(v4), port));
-                        }
-                    }
-                }
-            }
-        }
-    }
     let mut last = None;
     let mut conn = None;
     for addr in addrs.iter().take(4) {
@@ -1356,18 +1340,6 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
         done,
         pending: Vec::new(),
     })
-}
-
-/// Plain-JSON DNS-over-HTTPS via a resolver that isn't fake-IP-mapped.
-async fn reqwest_no_tls_json(url: &str) -> Result<serde_json::Value> {
-    let out = std::process::Command::new("curl")
-        .args(["-s", "--max-time", "6", url])
-        .output()
-        .context("doh curl")?;
-    if !out.status.success() {
-        bail!("doh curl failed: {}", String::from_utf8_lossy(&out.stderr));
-    }
-    serde_json::from_slice(&out.stdout).context("doh json")
 }
 
 /// Chained dial: h3/QUIC CONNECT to the ingress (target = exit edge); the
