@@ -96,21 +96,26 @@ cp config.toml.example config.toml   # then edit paths/mode
 ```
 
 ```toml
+# relayd daemon config — the single source of truth for the launchd
+# job. Mode changes: edit [policy] mode, the daemon picks it up
+# (poll) and restarts NSP.
+
 listen  = "127.0.0.1:18083"
 config  = "servers.json"          # Apple's signed edge list
 bundle  = "tokens/bundle.json"    # blind-signed relay tokens
 vendor  = "CloudFlare"            # CDN vendor for the pool
 geohash = "wx4f"
 
-interval = 1800   # goodconfig install period, seconds
+interval = 1800  # goodconfig install period, seconds
 refresh  = 21600  # token bundle refresh, seconds (0 = off)
 
 [policy]
 mode  = "pin"      # off | allow | pin
 dylib = "tools/policyblock/policyblock.dylib"
 
-# optional: route the goodconfig fetch through an external proxy
-# (default: relayd's own SOCKS listener — i.e. the relay itself)
+# Route for the goodconfig config download (optional).
+# Empty/absent = through relayd's own SOCKS listener (the relay itself).
+# Set a proxy for first-boot bootstrap when the relay isn't up yet:
 # [goodconfig]
 # proxy = "socks5h://127.0.0.1:1681"
 ```
