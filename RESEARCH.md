@@ -1250,3 +1250,56 @@ the enc_str names, so the exact VALUES (`proxy-quic-forwarding`,
 `capsule-protocol`, `priority` forms) can be decoded offline on the next
 live window. Until then the §25 shapes stand; all client work that the
 current credentials allow is implemented (§24/§25).
+
+## 26. Region-lock bypass on macOS 26.6 (working end-to-end)
+
+Machine boots to "Subscriber Unsupported Region" (direct CN IP). Full
+bypass chain, all verified live:
+
+1. **Signed payload**: `GET mask-api/v6_2/fetchConfigFile` with
+   `X-Mask-User-Tier: SUBSCRIBER_UNLIMITED` through a US egress
+   (`socks5h://nexus:1681` works — fetches 164 KB, sig ECDSA P-256
+   verifies against `CN=com.porcupine.config.signing.prod` leaf, 19
+   tier-2 policies). Split wrapper fields into
+   `NSPConfiguration/ProxyConfigurationData` +
+   `NSPSignatureInfo/{signature,certificates,signatureAlgorithm=1}` —
+   the cert array REQUIRES its `$class` (NSMutableArray UID) or NSP
+   logs "No valid certificates to verify signed configuration".
+   `diskVersion` MUST be 24 on this build (27 = PrivateRelayFix's
+   macOS 27 value → "Saved disk version ... does not match latest
+   supported version (24)" → config discarded).
+2. **Etag**: server-minted base64; any stable string works (NSP only
+   logs it on failure). Ours = sha256(config) b64.
+3. **Tier force**: NSP's CSF subscription completion downgrades
+   UserTier to FREE (NSNumber 1) even when canUse=true — live-hooked
+   `setUserTier:` showed desc=@"1". policyblock now rewrites any tier
+   arg to 2 (`TIERF` log lines).
+4. **Do NOT post** `com.apple.networkserviceproxy.reset`: the reset
+   handler logs "resetting configuration" + "Removed signature info to
+   preference file" — it destroys the injected payload. csfgeo/guard
+   no longer post it.
+5. **DYLD env after reboot**: `launchctl asuser 501 setenv` fails from
+   an SSH bootstrap ("Could not switch to audit session"). Working
+   mechanism: a user LaunchAgent (`local.pb.envset`) that runs
+   `launchctl setenv` at load — the agent runs inside the GUI launchd,
+   so NSP's job inherits DYLD_INSERT_LIBRARIES +
+   POLICYBLOCK_ALLOW_TAKEOVER at spawn.
+6. **Status**: `Setting service status Active`, tier=2,
+   tier2Policies=19, divert live (curl egress = relay CF exit PHX).
+
+**Isolation findings**: the router nft `cdn_iso` drop only applies to
+FORWARDED traffic — host-originated NSP flows (2620:149 ingress QUIC)
+bypass it, so network-level vendor steering is impossible; egress
+vendor is chosen server-side at the ingress. The Akamai path is
+reached by registering its agent (cleared PreferredPaths for
+CloudFlare/Fastly in NSPProxyAgentManagerPreferences → "Registered
+Akamai proxy agent ... adding 3 tokens").
+
+**PAT hook addresses** (current boot, NetworkServiceProxy.framework):
+setCustomAttester 0x1bff25488, TokenRequest.init 0x1bff2340c,
+handleTokenResponse 0x1bff28498, fetchToken 0x1bff254fc,
+setBaaParameters 0x1bff02640, setAuthInfo 0x1bff02708, setTokenInfo
+0x1bff026a4, setAuxiliaryAuthArrays 0x1bff0276c, setAccessTokenURL
+0x1bff08c68. pat.js updated; arms cleanly on the live process. The
+Akamai PAT mint fires on the next token refresh cycle (≤1h TTL) —
+hooks are attached and will capture it into /tmp/patcap.log.
