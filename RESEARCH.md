@@ -1172,3 +1172,51 @@ All three ✖/⚠ are edge-side: our bytes are accepted at the transport layer
 and refused at the relay layer. Watching canary: the Go client fails
 identically, so any change must come from Akamai's side (token key roll /
 edge state), not from our stack.
+
+## 25. How the real NSP sends requests — captured verbatim
+
+Frida hooks (`nw_http3_stream_send_fields` + `lsqpack_enc_enc_str`) on NSP
+with the privacy-block dylib attached (capture-only; the dylib's "blocked
+takeover" state is why the wire never showed CDN flows — the takeover was
+off. With the dylib removed, HTTP curl egress = Fastly v6 `2a04:4e41:…`,
+proving the native relay takes over TCP:80 end-to-end).
+
+**Hop 1 — ingress (h3 CONNECT-UDP to mask.icloud.com):**
+```
+:authority            mask.icloud.com
+:path                 /.well-known/masque/udp/<egress-edge>/<port>/
+:protocol             connect-udp
+proxy-quic-forwarding
+capsule-protocol
+priority
+proxy-authorization   PrivateToken token=<PrivacyPass device PAT>  (×2)
+```
+- egress edge name+port live in `:path` — observed
+  `us-pst.exp.fastly-masque.net/2495` and `cp4.cloudflare.com/443` (the
+  fetchPreferredPath winner changes between sessions)
+- the token is the **PrivacyPass device PAT** (`AAKrYizK…`, PrivateAccess
+  Tokens chain) — NOT the RSABSSA vendor tokens in our bundle
+- `proxy-authorization` is sent **twice** with the same PAT
+
+**Hop 2 — egress (plain request inside the tunnel):**
+```
+:authority            <origin>:<port>          (seen: hostname:80 AND
+                                                resolved IP:80 forms)
+priority
+proxy-authorization   PrivacyToken token=<exit-vendor RSABSSA PAT>
+sec-ch-geohash        "wx4f"
+```
+- CF egress observed with the CloudFlare-store token (keyID 7bda8433);
+  Fastly egress with the Fastly-store token
+- no CONNECT, no `:protocol` — an ordinary proxied request
+
+**Implications for our client:**
+1. The ingress hop should be CONNECT-UDP (RFC 9298) with the egress in
+   `:path`, capsule protocol enabled, HTTP datagram flow-control; the
+   origin request rides the same session as hop 2's plain request.
+2. Our h2 CONNECTs to Fastly/CF happen to work because those endpoints
+   double as masque servers, but the native shape is CONNECT-UDP + plain
+   request — Akamai's gh-g h3 edge (CONNECT 400) is likely CONNECT-UDP-only,
+   which would explain the 400 for our plain CONNECT.
+3. A device PAT (PrivacyPass) is needed for hop 1 — we cannot mint that
+   offline; it must come from the keychain/live PAT store.
