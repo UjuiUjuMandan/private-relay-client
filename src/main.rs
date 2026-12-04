@@ -158,6 +158,44 @@ fn build_pool(
     h3: bool,
 ) -> Result<Vec<masque::Options>> {
     let blobs = bun.all();
+    // Footgun guard: bare `relayd socks` defaults to Fastly, but the
+    // current bundle may not carry plain "Fastly" tokens. If the
+    // requested (single-hop) vendor has no tokens, fall back to the
+    // vendor with the freshest ones and say so.
+    if entry.eq_ignore_ascii_case("fastly")
+        || entry.eq_ignore_ascii_case("cloudflare")
+        || entry.eq_ignore_ascii_case("akamai")
+    {
+        let want = title_vendor(&entry);
+        if tokens::best_for(&blobs, &want).is_err() {
+            let mut counts: Vec<(String, usize)> = Vec::new();
+            let mut seen = std::collections::BTreeMap::new();
+            for b in &blobs {
+                *seen.entry(b.vendor.clone()).or_insert(0usize) += 1;
+            }
+            counts.extend(seen.into_iter());
+            counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+            if let Some((alt, _)) = counts
+                .into_iter()
+                .find(|(v, _)| ["Fastly", "CloudFlare", "Akamai"].contains(&v.as_str()))
+            {
+                log::warn!("no tokens for {want:?}; falling back to {alt:?} (most tokens)");
+                return build_pool_inner(servers, bun, &alt, exit, geohash, h3);
+            }
+        }
+    }
+    build_pool_inner(servers, bun, entry, exit, geohash, h3)
+}
+
+fn build_pool_inner(
+    servers: &mut Vec<config::Server>,
+    bun: &tokens::Bundle,
+    entry: &str,
+    exit: Option<String>,
+    geohash: &str,
+    h3: bool,
+) -> Result<Vec<masque::Options>> {
+    let blobs = bun.all();
     let entry = entry.to_string();
     let mut out = Vec::new();
 

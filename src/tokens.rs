@@ -100,10 +100,12 @@ pub fn best_for<'a>(blobs: &'a [Blob], vendor: &str) -> Result<&'a Blob> {
     match best {
         Some(b) => Ok(b),
         None => {
-            let have: Vec<String> = blobs.iter().map(|b| b.vendor.clone()).collect();
+            let have: std::collections::BTreeSet<String> =
+                blobs.iter().map(|b| b.vendor.clone()).collect();
             bail!(
-                "no tokens for vendor {vendor:?} (bundle has: {})",
-                have.join(", ")
+                "no tokens for vendor {vendor:?} (bundle has {} tokens for: {})",
+                blobs.len(),
+                have.into_iter().collect::<Vec<_>>().join(", ")
             )
         }
     }
