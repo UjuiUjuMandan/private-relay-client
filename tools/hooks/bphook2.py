@@ -116,6 +116,12 @@ def dumpSF(frame, bp_loc, internal_dict):
         raw = read_mem(proc, addr, 384)
         if raw:
             log3(f'### pid{tpid(frame)} send_fields\n'+raw.hex())
+        # [relayd-debug] also dump x1/x2 — the QPACK-encoded field block +
+        # stream id, so the full field VALUES can be decoded offline
+        x1 = reg(frame, 'x1'); x2 = reg(frame, 'x2')
+        r1 = read_mem(proc, x1, 256); r2 = read_mem(proc, x2, 256)
+        if r1: log3(f'### pid{tpid(frame)} SF.x1\n'+r1.hex())
+        if r2: log3(f'### pid{tpid(frame)} SF.x2\n'+r2.hex())
     except Exception as e:
         log3('ERR '+str(e))
     return False

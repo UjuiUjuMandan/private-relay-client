@@ -1242,3 +1242,11 @@ same chain §8 documented) and is short-lived — it cannot be minted offline.
 That is the one missing credential for a fully native-shaped client; the
 working cells (Fastly h2, CF h2/h3, Apple→Fastly, Apple→CF) keep working
 because their masque endpoints accept our RSABSSA tokens directly.
+
+**Capture-window status:** the relay session opens irregularly (config/
+token-state driven, not on every bounce). When it does, the enhanced
+`dumpSF` hook now also dumps x1/x2 (QPACK-encoded field block) alongside
+the enc_str names, so the exact VALUES (`proxy-quic-forwarding`,
+`capsule-protocol`, `priority` forms) can be decoded offline on the next
+live window. Until then the §25 shapes stand; all client work that the
+current credentials allow is implemented (§24/§25).
