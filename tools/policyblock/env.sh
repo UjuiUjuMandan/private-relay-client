@@ -7,12 +7,10 @@
 # Applies launchctl env vars in the GUI domain and restarts NSP so the
 # new mode takes effect immediately (the env is only read at spawn).
 D=/Users/v/git/private-relay-client/tools/policyblock
-DY="$D/policyblock.dylib"
 MODE=$(cat "$D/mode" 2>/dev/null || echo off)
-# Route through the GUI-domain agent: launchctl setenv from an SSH
-# bootstrap lands in the WRONG launchd (the one that owns NSP is the
-# GUI/Aqua session's). Kicking the local.pb.envset agent runs env.sh
-# INSIDE the GUI session; write the mode for it and let it set the vars.
+# Single env var. Set it INSIDE the GUI domain by kicking the
+# local.pb.envset agent (launchctl setenv from an SSH shell lands in
+# the wrong launchd). env.sh re-reads the mode file when run there.
 echo "$MODE" > "$D/mode"
 /bin/launchctl kickstart "gui/$(id -u)/local.pb.envset" 2>/dev/null
 sleep 1

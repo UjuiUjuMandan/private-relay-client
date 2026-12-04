@@ -94,9 +94,23 @@ static void stub_imp(id self, SEL _cmd, id a, id b, id c) { }
 static int g_takeover = 0;  // ENV2/ENV3: takeover allowed -> tier forcing on
 static IMP g_orig_setUserTier = NULL, g_orig_setUserTier2 = NULL, g_orig_setUserPrefTier = NULL;
 static id our_force2(id val) {
-    // Only force tier=2 when takeover is ALLOWED (ENV2/ENV3). In ENV1
-    // (takeover blocked) the disable flow needs tier→FREE to stick.
-    if (!g_takeover || !val) return val;
+    // ENV2/ENV3: force tier=2 (region-lock bypass).
+    // ENV1: force tier=1 (FREE) — the reverse of pin: NSP reports
+    // Disabled, the divert tears down automatically, and any toggle-on
+    // flips straight back off.
+    if (!val) return val;
+    if (!g_takeover) {
+        @try {
+            if ([val isKindOfClass:[NSNumber class]]) {
+                long long n = [(NSNumber *)val longLongValue];
+                if (n != 1) {
+                    wline("TIERF", (const unsigned char *)"force1", 6);
+                    return [NSNumber numberWithLongLong:1];
+                }
+            }
+        } @catch (NSException *e) {}
+        return val;
+    }
     @try {
         if ([val isKindOfClass:[NSNumber class]]) {
             long long n = [(NSNumber *)val longLongValue];
@@ -468,14 +482,15 @@ static void policyblock_init(void) {
         "addPreferredProxy:agentUUID:withDomainFilter:",
         "addNetworkDiscoveryProxyAgent:with:",
     };
-    // Takeover control:
-    //   (unset)                 → ENV 1: block takeover (stub the 4 installers)
-    //   POLICYBLOCK_ALLOW_TAKEOVER=1 → ENV 2: capture-only, installers intact
-    //   POLICYBLOCK_PIN_TAKEOVER=1   → ENV 3: installers intact AND the
-    //     remove*/disable paths stubbed, so the Settings toggle cannot turn
-    //     takeover off once enabled.
-    int takeover = getenv("POLICYBLOCK_ALLOW_TAKEOVER") != NULL;
-    int pin = getenv("POLICYBLOCK_PIN_TAKEOVER") != NULL;
+    // Takeover control — single env var:
+    //   POLICY=allow → ENV 2: capture-only, installers intact
+    //   POLICY=pin   → ENV 3: installers intact AND remove*/disable
+    //                       paths stubbed (toggle cannot turn it off)
+    //   (unset / any other value) → ENV 1: block takeover (stub the 4
+    //                       installers)
+    const char *mode = getenv("POLICY");
+    int takeover = (mode && (strcmp(mode, "allow") == 0 || strcmp(mode, "pin") == 0));
+    int pin = (mode && strcmp(mode, "pin") == 0);
     g_takeover = takeover;
     IMP imp = takeover ? NULL : (IMP)stub_imp;
     int blocked = 0;
@@ -484,19 +499,19 @@ static void policyblock_init(void) {
         Method m = class_getInstanceMethod(C, s);
         if (m && !takeover) { method_setImplementation(m, imp); blocked++; }
     }
-    NSLog(@"[policyblock] pin=%d takeover=%d", pin, takeover);
-    if (pin && takeover) {
+    if (pin) {
         static const char *removes[] = {
             "removePreferredProxy:apply:",
             "removeObliviousProxyAgent:forHostname:apply:",
             "removeProxiedContentAgent:apply:",
-            "removePolicyWithID:",
+            "removePoliciesForMPTCPConverterProxy:",
         };
         for (unsigned long i = 0; i < sizeof(removes) / sizeof(removes[0]); i++) {
             Method m = class_getInstanceMethod(C, sel_registerName(removes[i]));
             if (m) { method_setImplementation(m, (IMP)stub_imp); blocked++; }
         }
     }
+    NSLog(@"[policyblock] mode=%s takeover=%d pin=%d", mode ? mode : "(unset)", takeover, pin);
 
     // region-lock force: the subscription completion downgrades UserTier /
     // proxyAccountType to FREE (1) even when canUse=true. Force 2.

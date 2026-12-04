@@ -1323,3 +1323,10 @@ silently failed (undeclared `g_takeover` after the revert) and left the
 old binary in place — ALWAYS check clang's exit status, and verify the
 constructor log line (`blocked N installers` / `pin=N takeover=N`)
 matches the expected mode before blaming NSP.
+
+**ENV1 auto-off (reverse of pin):** off mode now forces UserTier to
+FREE (1) — the mirror of ENV2/3's tier=2 force. NSP then reports
+Disabled, the divert tears down on its own, and any toggle-on flips
+straight back off (user-confirmed: "toggle is now always off").
+Implementation: `our_force2` branches on `g_takeover` — ENV1 forces 1
+(`force1` log line), ENV2/3 force 2 (`force2`).
