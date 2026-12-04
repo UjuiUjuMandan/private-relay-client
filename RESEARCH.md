@@ -486,3 +486,28 @@ Akamai-only PreferredPaths are active. Do NOT attach the lldb h3-hook set
 to a long-lived NSP (it crashed the process); frida PAT hooks are the
 stable channel, runner must be root.
 
+
+## §14 bplist int-encoding fix — pin mode fully operational (Dec 5 morning)
+
+ROOT CAUSE of the decode failure: `src/bplist.rs` wrote `$version=100000`
+with an 8-byte-int marker (0x13) but only 4 bytes of body; NSKeyedUnarchiver
+read past the object into the next one → `$version=429498324488014` →
+"incomprehensible archive version" → payload discarded, 5-byte stub written,
+every NSP spawn. plistlib tolerates the malformed object — offline tests
+always passed. Fixed: 0x12 (4-byte) for the u32 range, 0x13 only for i64.
+
+Verified after fix:
+- domain payload: NSPConfiguration (163374 B) + NSPSignatureInfo (2613 B),
+  both $version=100000, decoded by NSP with no errors.
+- NSP Active; tokens minted for ALL vendors ("Apple/Fastly/CloudFlare/…
+  tokens added"); policyblock dumps the stores to the unified log
+  ([pb-cap] STORE|<acct>|<len>|cNNN/MMM).
+- `tools/extract_stores.py` reassembles those dumps → tokens/bundle_fresh.json
+  (9 stores, 322 tokens, expiries).
+- relayd test + SOCKS5 e2e with the fresh bundle: Fastly 200, CF 200,
+  socks5 :18083 → relay egress (loc=US).
+- mode=pin stable for minting; installers stubbed → no NEW kernel divert
+  policies. OPEN: curl direct still shows a relay egress (2a09:bac5) — the
+  stale kernel policies from the pre-policyblock era were never removed
+  (pin stubs the remove* paths too) — one-time cleanup: mode=off cycle, or
+  investigate whether the observed egress is phantomsocks routing instead.
