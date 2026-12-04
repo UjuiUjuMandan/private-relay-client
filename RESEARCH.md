@@ -1232,3 +1232,13 @@ hold. Hop 1 cannot be authenticated without a live PAT from the PAT store.
 
 The complete native protocol (§25) is now reproducible shape-for-shape
 except that one credential.
+
+**Hop-1 credential (the blocker):** the CONNECT-UDP token (`AAKrYizK…`,
+PrivacyPass/PrivacyToken shape) is NOT in any durable keychain store — the
+policyblock store dump shows only the 9 RSABSSA ProxyToken stores. The
+device PAT comes from the live PrivacyAccessTokens issuance chain
+(PrivateAccessTokens daemon ↔ mask-api, BAA/anisette-authenticated, the
+same chain §8 documented) and is short-lived — it cannot be minted offline.
+That is the one missing credential for a fully native-shaped client; the
+working cells (Fastly h2, CF h2/h3, Apple→Fastly, Apple→CF) keep working
+because their masque endpoints accept our RSABSSA tokens directly.
