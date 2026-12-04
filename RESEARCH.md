@@ -9,7 +9,7 @@ Verified live on this machine (macOS 27.2, arm64) unless noted. Primary sources:
   FINDINGS.md (region gating, endpoint inventory) — its good-config defaults
   snapshot mechanism is what kept a working config alive during this study.
 - net4people/bbs#87 + gfw.report (QUIC/TLS observations).
-- Apple "iCloud Private Relay Overview" (Dec 2021) + "Prepare your network" docs.
+- Apple "iCloud Private Relay Overview" (2021) + "Prepare your network" docs.
 
 ## 1. Endpoints (live-verified + daemon strings)
 
@@ -128,9 +128,9 @@ Off-device strategy (two phases):
   `vcg0`, `vcfc`, `ucfv`); Akamai has per-geohash egress hostnames
   (`q1.de-cet.gh-g.v1.akaquill.net`).
 
-## 5. Live observations on this machine (2026-11-29 / 30)
+## 5. Live observations on this machine
 
-### Tokens extracted from Keychain (2026-11-30)
+### Tokens extracted from Keychain
 
 - Stores: `com.apple.NetworkServiceProxy.ProxyToken`, accounts = config vendor names
   (`Apple`, `Apple_2`, `Apple_Relay`, `CloudFlare`, `CloudFlare_OHTTP_Relay`,
@@ -185,7 +185,7 @@ works from any process; all NSP classes visible in ObjC runtime:
   Network.framework (`nw_http_authentication_apply_authorization` has native
   `PrivateToken` scheme).
 
-### Session 2026-11-30 (part 2): architecture truth + RelayHop PoC
+### Architecture truth + RelayHop PoC
 
 - **The MASQUE data plane runs inside each app**, not NSP. NSP only provisions
   (config fetch, token minting, reporting). Evidence: `Received success indication
@@ -238,9 +238,9 @@ The exact `Proxy-Authorization` value format. Decisive options:
   `openssl s_client -enable_server_rpk` pipes; `tools/socksfwd` = CONNECT-front/SOCKS5-back.
 - Native NSP routes its relayed traffic through a local splitter proxy on this machine — i.e.
   system relay currently tunnels via the user's splitter; tokens in Keychain were
-  re-minted 2026-11-29 (mdat).
+  re-minted on demand (mdat).
 
-### h2 to ingress works (2026-11-30)
+### h2 to ingress works
 
 Hand-built h2 over RPK TLS (`openssl s_client -enable_server_rpk -quiet` pipe +
 hpack-encoded frames) reached `mask-h2.icloud.com:443`:
@@ -338,7 +338,7 @@ Milestones:
 5. ⏳ redemption header format (SIP-off Frida capture OR CFNetwork disasm)
 6. ⏳ two-hop tunnel + SOCKS5 front
 
-## 7. Session 2026-11-30 (part 3): root attach + what we know for sure
+## 7. Root attach + what we know for sure
 
 ### Captured (ground truth)
 - NSP's **authenticated `fetchAuthTokens` POST** (h2 via libapple_nghttp2, captured via
@@ -444,7 +444,7 @@ Remaining unknowns for full parity: exact geohash selection (4-char prefix of
 ingress-provided value), QPACK dynamic-table policy (Apple uses static+huffman only),
 token usage feedback endpoint.
 
-## 9. Session part 4: FALLBACK PATH DECODED + FIRST 200 TUNNEL
+## 9. Fallback path decoded + first 200 tunnel
 
 ### nft blocks (router, applied)
 - `udp dport 443 → 17.248.0.0/16 + 2620:149::/32` (Apple ingress h3)
@@ -525,7 +525,7 @@ A minimal client can implement ONLY the Fastly/CF single-hop path (one CONNECT, 
 token header) — the two-hop Apple-ingress route is optional. Document the privacy
 difference: single-hop = CDN sees client IP; two-hop = only Apple sees it.
 
-## 10. Session part 5: h2 FALLBACK FULLY DECODED + OWN CLIENT END-TO-END SUCCESS
+## 10. h2 fallback fully decoded + own client end-to-end success
 
 ### Why earlier hooks missed the h2 path
 Network.framework embeds its OWN private nghttp2 (local statics: send_callback,
@@ -589,9 +589,9 @@ proxy limitation.
   h3 RPK later). SOCKS5 front → per-origin CONNECT on pooled h2 session(s).
 - Full JWT recapture still pending (self-minting path).
 
-## 11. Login chain investigation (session part 6)
+## 11. Login chain investigation
 
-### What NSP logs revealed (04:18-08:25 session)
+### What NSP logs revealed
 - `authentication type BAA_ANISETTE` — fetchAuthTokens auth = anisette-based BAA,
   NOT Secure-Enclave-only. Cross-platform mint plausible (apple-private-apis crate
   implements GrandSlam+anisette in Rust).
@@ -616,7 +616,7 @@ proxy limitation.
 3. fetchAuthTokens: RSABSSA blinding w/ config f7 keys + anisette/BAA headers.
 4. Tunnel: h2-TCP single-hop PROVEN (§10); h3+RPK later.
 
-### 🏆 fetchAuthTokens request CAPTURED IN FULL (08:5x, tools: /tmp/akid.js via NSURLSession hook)
+### fetchAuthTokens request captured in full (tools: /tmp/akid.js via NSURLSession hook)
 
 Request (NSURLSession in NSP, HTTP/3 to mask-api.icloud.com → 17.248.216.28, 200 in 458ms):
 ```
@@ -776,7 +776,7 @@ token verification and future vendor-agnostic blinding tests).
 - Gotcha fixed: emBits = modBits-1 (RFC 8017), NOT modBits (top bit must be
   cleared); emsaPSSEncode takes pre-hashed mHash.
 
-## §12 Token capture from live NSP + Go client end-to-end success (20:35 session)
+## 12. Token capture from live NSP + Go client end-to-end success
 
 ### Capture method (durable: tools/hooks/token_xpc.js + token_xpc.py)
 Hook `xpc_data_create` inside networkserviceproxy, filter len 321/354 → the
@@ -824,7 +824,7 @@ tokens are bearer credentials, portable across sessions/processes/OSes.
     different handshake (h3-only? HTTP/1.1?) — Fastly 2495 works, not blocking
   - CloudFlare cp4:443 TLS EOF — same class of issue
 
-## §13 policyblock: takeover-free minting + flow-independent capture (Dec 1 evening)
+## 13. Policyblock: takeover-free minting + flow-independent capture
 
 ### Goal
 User wants iPR usable ONLY by the Go client — no DNS/Safari/HTTP takeover.
@@ -864,18 +864,18 @@ policyblock dylib splits them.
 5. launchd exponential throttle: every crash-loop/restart extends the deferral
    (600→1200 s). Do NOT poke kickstart; wait out the deferred spawn.
 
-### State at 21:15 Dec 1
-- Fixed dylib built; NSP respawn (throttled) expected ~21:24.
+### State summary
+- Fixed dylib built; NSP respawn (throttled) expected shortly after.
 - Pending verification: RSABSSA fetches succeed (Apple/Fastly/CF) with
   clientNonce non-null → mint_events.log REQ/RNG/SIG populated →
   `tools/build_mint_bundle.py tokens/mint_events.log` → bundle → relayd test.
-- Bundle v1 on disk valid to ~Dec 3 regardless; policyblock block verified
+- Bundle v1 on disk was valid for days regardless; policyblock block verified
   (curl stays CN direct with the service Active).
 - regionguard: re-bootstrapped (config backstop). DYLD_INSERT setenv is
   session-scoped (cleared at logout/reboot — re-run:
   launchctl setenv DYLD_INSERT_LIBRARIES <path>).
 
-## 14. Native client hello captured (Dec 2, live) — rotating SNI discovered
+## 14. Native client hello captured — rotating SNI discovered
 
 Capture: native client session right after NSP respawn (toggle On), en0,
 `/tmp/native.pcap`. The active native data path is **TCP/443 h2 fallback to the
@@ -914,7 +914,7 @@ Native hello capture + PCAP: `/tmp/native.pcap`, `/tmp/native2.pcap`;
 dissection commands in this section. ClientHello (native) also decoded:
 ciphers GREASE-first; SNI see above; `session_id` 32B random.
 
-## 15. ROOT CAUSE + RUST DATA PLANE WORKS (Dec 3)
+## 15. Root cause + Rust data plane works
 
 **The "TLS fingerprint gate" was our own bug.** The vendored-framing Writer
 slice `sid.to_be_bytes()[1..4]` emitted a **3-byte stream id** — every h2
@@ -933,7 +933,7 @@ dials) so inner TLS to real origins uses the vanilla rustls hello;
 `TUNNEL_DUMP` hex-logs the tunnel byte streams; `FLIGHT_DUMP` dumps the
 plaintext h2 flight from the vendored rustls Writer.
 
-## 16. SOCKS5 GREETING BUG (Dec 3)
+## 16. SOCKS5 greeting bug
 
 **The `relayd socks` "hang" was a protocol bug, not a runtime/tokio issue.**
 `handle_client` read the VER byte then sized the methods buffer as
@@ -948,7 +948,7 @@ byte, then `vec![0u8; nm[0]]`. Verified: greeting reply `05 00`, curl
 `--socks5-hostname` through the tunnel → HTTP 200 on example.com and
 google.com (Fastly entry, real content, ~1.4-1.9 s).
 
-## 17. Apple ingress: rotating SNI now emitted from boring (Dec 3 afternoon)
+## 17. Apple ingress: rotating SNI now emitted from boring
 
 **SNI override from boring works.** The boring SNI *callback* never runs on
 the client side (BoringSSL invokes `servername_callback` only in the SERVER
@@ -980,7 +980,7 @@ bundle. So token/session state on that entry (which token store Apple maps
 to the native ingress, and what per-session state the SETTINGS/ACK exchange
 requires) is the open variable, not TLS.
 
-## 18. TWO-HOP TUNNEL WORKS FROM RUST — Apple ingress via h3/QUIC (Dec 3 evening)
+## 18. Two-hop tunnel works from Rust — Apple ingress via h3/QUIC
 
 **The Apple ingress is h3/QUIC-only, and RPK-requesting is mandatory.** The
 400/401 blackholes came from the WRONG transport: the TCP/443 gateway at
@@ -1012,7 +1012,7 @@ sig_algs ONLY ecdsa_secp256r1_sha256 (0002 0403), **ext 20
 server_certificate_type = 0x02 (RPK)** — RFC 7250 rpk offer. Our rustls
 RPK hello is accepted as-is (no fingerprint gate on this ingress so far).
 
-## 19. h2/h3 transport matrix (Dec 3 evening) — all cells exercised
+## 19. h2/h3 transport matrix — all cells exercised
 
 Both transports wired into the client: `--h3` on `test`/`socks` dials the
 edge over QUIC (quinn + vendored-rustls RPK verifier, ALPN h3, **8-byte
@@ -1028,7 +1028,7 @@ path. Apple entries chain: h3 CONNECT to the ingress with uri = exit edge
 | Fastly→Fastly, **h3** (UDP 2495) | ✖ edge closes the connection on any CONNECT (H3_GENERAL_PROTOCOL_ERROR) with any token — Fastly's h3 dataplane exists (QUIC handshake OK) but doesn't serve CONNECT to us |
 | CloudFlare→CloudFlare, **h2** (TCP 443) | ✅ 200, repeatable |
 | CloudFlare→CloudFlare, **h3** (UDP 443) | ✅✅ 200 + `proxy-status: Cloudflare-Proxy; next-hop=…` + real origin flight, repeatable (probe AND `relayd --h3`) |
-| Akamai→Akamai, **h2** | ~ flaky edge: 1/6 earlier today → 0/10 bursts later; Go client EOFs identically (read frame: EOF) |
+| Akamai→Akamai, **h2** | ~ flaky edge: sporadically answers (1/6, 1/3 windows) then refuses bursts (0/10); Go client EOFs identically (read frame: EOF) |
 | Akamai→Akamai, **h3** (UDP 443) | ✖ QUIC handshake OK (8-B DCID) but CONNECT always 400 (any token/authority variant tried) |
 | Apple→Fastly, **h3** entry | ✅ 200 + next-hop fastly:2495 + real origin flight (h3 ingress → masque-h2 egress → origin TLS) |
 | Apple→CF, **h3** entry | ⚠ CONNECT 200 + next-hop CF:443, but the raw pipe hits CF's TLS:443 (masque at CF is QUIC-only) → inner hello `eof`; structurally unsupported this way |
@@ -1039,7 +1039,7 @@ Edges' QUIC listeners (QUIC handshake with 8-B DCID, verified): Fastly :2495
 + :443, CF cp4 :443, Akamai q1 :443 (multi-IP; staging IP set = wrong SNI →
 handshake failure 112), Apple mask :443.
 
-## 20. Fixing the ✖ cells (Dec 3 night)
+## 20. Fixing the ✖ cells
 
 **Apple→CF FIXED (6/6 repeatable).** Root cause: the chained TLS hop to the
 egress edge used the Go-mimicry (non-RPK) hello; **CF's masque edges require
@@ -1059,21 +1059,20 @@ goes to 17.248.x only) — Apple's h3 usage is ingress-only; its Fastly
 dataplane is TCP/2495 h2. Fastly h3 on 2495 doesn't serve CONNECT.
 
 **Akamai:** all stacks (Rust direct, Rust chained, Go, 5 pinned IPs, both
-hello styles) have been refused since ~11:32 (settings/rollout on the
-edge); the same cells answered 200 earlier today (a641e1d5 SJC 10:28,
-a6423eac SEA 11:31). Akamai h3 CONNECT = 400 always. Passive evidence
+hello styles) have been refused in long windows (settings/rollout on the
+edge); the same cells answered 200 in other windows. Akamai h3 CONNECT =
+400 always. Passive evidence
 only — CDN isolation (router firewall) is the planned next lever.
 
-**Akamai follow-up (19:55):** still refused on every stack (Rust h2 direct,
+**Akamai follow-up:** still refused on every stack (Rust h2 direct,
 Rust chained, Go; all resolved IPs pinned; h2 = silent TCP close after
-SETTINGS/WINDOW_UPDATE ack, h3 = CONNECT 400). Earlier windows today
-answered 200 (a641e1d5 SJC 10:28, a6423eac SEA 11:31) with the SAME code
-and token keyID — pure edge-side state. Retry when the edge heals (the
+SETTINGS/WINDOW_UPDATE ack, h3 = CONNECT 400). Other windows answered 200
+with the SAME code and token keyID — pure edge-side state. Retry when the edge heals (the
 Go client is the canary: when `--entry Akamai` answers again, the Rust
 cells will too, byte-for-byte the same flow). Passive evidence only; CDN
 isolation on the router (nft) is the next lever.
 
-**Akamai token-swat test (20:19):** running the gh-g h2 CONNECT with the
+**Akamai token-swat test:** running the gh-g h2 CONNECT with the
 **Apple PAT** (bundle swap) gets a different failure signature — a 4-byte
 HEADERS block `48 82 68 01` (their custom HPACK/QPACK-hybrid, not decodable
 as standard HPACK against our empty dynamic table) followed by immediate
@@ -1081,18 +1080,18 @@ stream end; with the **Akamai PAT** the stream just closes with no HEADERS
 at all. Both are rejections, and the Apple-PAT shape proves the gh-g reads
 and parses our CONNECT — the edge is actively refusing tokens it doesn't
 currently accept, not failing on transport. Same code + Akamai token
-answered 200+flight twice earlier today. Waiting on the edge to heal (Go
+answered 200+flight in earlier windows. Waiting on the edge to heal (Go
 canary) — or router-level CDN isolation to see native traffic for the
 exact current header shape.
 
-**Akamai h3 400 root shape (20:30):** the gh-g h3 request path rejects **any**
+**Akamai h3 400 root shape:** the gh-g h3 request path rejects **any**
 request — plain `GET` (no token) → 400 with zero headers, same as CONNECT —
 while an identical GET on cp4 answers 403 (expected auth stage). A 400 with
 an empty header block on a request that CF's h3 stack accepts byte-for-byte
 is an edge-side h3 request-path gate/defect, not an encoding issue (control
 + SETTINGS alone idle fine; manual QPACK encoder/decoder streams added
 nothing). Akamai h2's silent close and h3's 400 both appeared at the same
-~11:32 boundary — one edge state, two transports.
+boundary — one edge state, two transports.
 
 ## 21. Router CDN-isolation experiment (planned)
 
