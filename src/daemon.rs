@@ -1,18 +1,15 @@
 //! daemon mode: relayd as THE single launchd job for the whole system.
-//! = socks proxy + two loops that replace local.pb.envset and
-//! local.goodconfig:
+//! = socks proxy + two loops (replaces local.pb.envset +
+//! local.goodconfig, both deleted):
 //!
 //!   1. policy loop — watches tools/policyblock/mode (the "config");
-//!      on change writes the env var in the GUI domain (via the
-//!      local.pb.envset agent shell — the GUI launchd owns NSP, an SSH
-//!      `launchctl setenv` lands in the wrong domain) and restarts NSP.
+//!      on change applies POLICY=<mode> + DYLD_INSERT_LIBRARIES with
+//!      `launchctl setenv` (lands in the GUI domain — this daemon IS a
+//!      gui/501 job, so its launchctl hits the launchd that owns NSP)
+//!      and restarts NSP.
 //!   2. goodconfig loop — every INTERVAL, installs the known-good
 //!      config through relayd's own SOCKS listener (only in
 //!      allow|pin mode).
-//!
-//! envset mechanism: we run the tiny envset-gui.sh through
-//! `launchctl asuser 501` → `launchctl kickstart gui/501/local.pb.envset`,
-//! which runs envset-gui.sh INSIDE the GUI domain.
 
 use std::time::Duration;
 
@@ -44,11 +41,22 @@ fn restart_nsp() {
         .status();
 }
 
-/// Kick the envset agent inside the GUI domain so it applies the mode.
-fn apply_mode_via_agent(uid: u32) {
-    let _ = std::process::Command::new("launchctl")
-        .args(["kickstart", &format!("gui/{uid}/local.pb.envset")])
-        .status();
+/// Apply the mode directly: the daemon runs as a gui/501 launchd job,
+/// so its `launchctl setenv` lands in the GUI domain's launchd — the
+/// same domain that owns NSP. (The SSH "wrong domain" trap only ever
+/// applied to SSH-spawned processes.) This replaces the
+/// local.pb.envset LaunchAgent, which is deleted.
+fn apply_mode(mode: &str, uid: u32) {
+    let dyld = "/Users/v/git/private-relay-client/tools/policyblock/policyblock.dylib";
+    let lc = |args: &[&str]| {
+        let _ = std::process::Command::new("launchctl").args(args).status();
+    };
+    lc(&["setenv", "DYLD_INSERT_LIBRARIES", dyld]);
+    match mode {
+        "allow" | "pin" => lc(&["setenv", "POLICY", mode]),
+        _ => lc(&["unsetenv", "POLICY"]),
+    }
+    let _ = uid; // kept for symmetry with the old agent call
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -56,7 +64,7 @@ pub fn run(args: Args) -> Result<()> {
     let mut next = None;
     log::info!("daemon: policy mode = {last:?}; goodconfig every {:?}", args.interval);
     // apply the mode we started with
-    apply_mode_via_agent(args.uid);
+    apply_mode(&last, args.uid);
 
     loop {
         // 1. policy mode watcher (1 s poll — the file is tiny)
@@ -64,7 +72,7 @@ pub fn run(args: Args) -> Result<()> {
         if m != last {
             log::info!("daemon: policy mode {last:?} → {m:?}: restart NSP");
             last = m.clone();
-            apply_mode_via_agent(args.uid);
+            apply_mode(&last, args.uid);
             std::thread::sleep(Duration::from_secs(1));
             restart_nsp();
         }
