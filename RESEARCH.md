@@ -1110,3 +1110,40 @@ stream for the header shapes per forced entry.
 | ISOLATE-AKAMAI | drop Apple+Fastly+CF UDP (keep Akamai) | native client forced onto Akamai only → does its h3 CONNECT still 400, and what h2 header shape does it use |
 | ISOLATE-CLOUDFLARE | drop Apple+Fastly UDP (keep CF+Akamai) | CF vs Akamai comparison |
 | ISOLATE-APPLE | drop Fastly+CF+Akamai UDP (keep Apple) | Apple-h3-only baseline |
+
+## 22. Router isolation live — native edge ladder captured (corrected)
+
+**Caveat first:** the §22-as-first-written conclusion ("mask-only, no
+fallback") was taken while the policy-block dylib was still armed on NSP —
+that state neuters the relay config and produced a poisoned observation.
+Re-observed with the dylib **disarmed** and iPR freshly re-toggled; the
+four isolation modes were then re-run with drop counters on the router's
+forward chain, watching NSP only (the host's third-party VPN services —
+usque, the Firefox-VPN proxy-demo — excluded; their flows to
+`2a04:4e41:8001::1:2499`, `23.246.184.x`, `162.159.197.2`,
+`216.126.225.224` are NOT the native client).
+
+**The native ladder (on-wire, policy-block off):**
+
+1. `mask.icloud.com` h3 — v6 `2620:149:af1/af6::10:443` (v4 `17.248/16`);
+   fake-IP `6.0.0.67` appears locally via the DNS interceptor
+2. **Akamai relay v6** — `2a02:26f7:168:0/1::ace0:…:443`
+3. **Cloudflare relay v6** — `2606:4700:10::6814:…:443`
+4. **Akamai relay v4** — `172.224.208.71:443` (a /24 that also appears in
+   the router's `apple_ingress4` set)
+
+**Per-mode observations:**
+
+| mode | observed |
+|---|---|
+| ISOLATE-AKAMAI (drop Apple+Fastly+CF) | mask h3 Initials dropped (296 v4 + 18 v6); ladder stops before Akamai legs because mask itself is blocked |
+| ISOLATE-CLOUDFLARE (drop Apple+Fastly v4+v6) | mask h3 dropped (988 v6 drops climbing), **and the ladder continues: Akamai v6 (`2a02:26f7:168`) + CF v6 (`2606:4700:10`) dials seen leaving the Mac — both then dropped at the router** |
+| FORCE-H2 (drop all relay UDP) | h3 retries keep hitting drops; no TCP fallback dial from a cold NSP state — the historical mask-h2 h2 capture came from a warm/cached session |
+| ISOLATE-APPLE (drop Fastly+CF+Akamai) | `2620:149:af1::10:443` full QUIC handshake completes (Initial + 1-RTT protected) |
+
+**Corrected conclusion:** the native client **does** dial the CDN relay
+edges directly, as a fallback ladder after mask.icloud.com h3 fails —
+Akamai relay v4/v6 and CF relay v6 are all dialed by NSP itself, not only
+server-driven egress hops. (The earlier "Akamai/Fastly/CF are never dialed
+by NSP" statements are retracted.) The Rust client's per-vendor entries
+mirror this topology.
