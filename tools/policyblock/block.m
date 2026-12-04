@@ -94,30 +94,27 @@ static void stub_imp(id self, SEL _cmd, id a, id b, id c) { }
 static int g_takeover = 0;  // ENV2/ENV3: takeover allowed -> tier forcing on
 static IMP g_orig_setUserTier = NULL, g_orig_setUserTier2 = NULL, g_orig_setUserPrefTier = NULL;
 static id our_force2(id val) {
-    // ENV2/ENV3: force tier=2 (region-lock bypass).
-    // ENV1: force tier=1 (FREE) — the reverse of pin: NSP reports
-    // Disabled, the divert tears down automatically, and any toggle-on
-    // flips straight back off.
-    if (!val) return val;
-    if (!g_takeover) {
-        @try {
-            if ([val isKindOfClass:[NSNumber class]]) {
-                long long n = [(NSNumber *)val longLongValue];
-                if (n != 1) {
-                    wline("TIERF", (const unsigned char *)"force1", 6);
-                    return [NSNumber numberWithLongLong:1];
-                }
-            }
-        } @catch (NSException *e) {}
-        return val;
+    // Tier force is mode-gated:
+    //   pin   → force 2 (disable flow sets 1; we bounce it back so NSP
+    //           never reports Disabled — the reverse of nothing)
+    //   allow → pass-through (the user must be able to toggle off)
+    //   off   → force 1 (auto-off: any enable flips straight back)
+    static int s_mode = -1; // -1 unknown, 0 off, 1 allow, 2 pin
+    if (s_mode < 0) {
+        const char *m = getenv("POLICY");
+        s_mode = (m && strcmp(m, "pin") == 0) ? 2 : (m && strcmp(m, "allow") == 0) ? 1 : 0;
     }
     @try {
         if ([val isKindOfClass:[NSNumber class]]) {
             long long n = [(NSNumber *)val longLongValue];
-            if (n != 2) {
-                wline("TIERF", (const unsigned char *)"force2", 6);
-                return [NSNumber numberWithLongLong:2];
+            long long want = s_mode == 2 ? 2 : s_mode == 0 ? 1 : n;
+            if (n != want) {
+                char buf[40]; snprintf(buf, sizeof buf, "force %lld→%lld", n, want);
+                wline("TIERF", (const unsigned char *)buf, strlen(buf));
+                return [NSNumber numberWithLongLong:want];
             }
+            char buf[40]; snprintf(buf, sizeof buf, "tier=%lld ok", n);
+            wline("TIERF", (const unsigned char *)buf, strlen(buf));
         }
     } @catch (NSException *e) {}
     return val;

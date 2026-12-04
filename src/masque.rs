@@ -1277,7 +1277,7 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
     log::debug!("h3 CONNECT status {status} from {}", o.host);
     if !(200..300).contains(&status) {
         for (k, v) in resp.headers() {
-            log::info!("  hdr {}: {:?}", k, String::from_utf8_lossy(v.as_bytes()));
+            log::debug!("  hdr {}: {:?}", k, String::from_utf8_lossy(v.as_bytes()));
         }
         // drain the response body for the error page (400s here carry text)
         let mut msg = Vec::new();
