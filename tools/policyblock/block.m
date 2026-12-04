@@ -166,7 +166,7 @@ static void dump_proxytoken_stores(void);
 static id our_addActivated(id self, SEL _cmd, void *d) {
     @try {
         if (d) {
-            dispatch_data_t dd = (dispatch_data_t)d;
+            dispatch_data_t dd = (__bridge dispatch_data_t)d;
             if (dispatch_data_get_size(dd) == 256) {
                 unsigned char *buf = (unsigned char *)malloc(256);
                 __block size_t off = 0;
@@ -192,7 +192,7 @@ static IMP g_orig_addAux = NULL;
 static id our_addAux(id self, SEL _cmd, void *d) {
     @try {
         if (d) {
-            dispatch_data_t dd = (dispatch_data_t)d;
+            dispatch_data_t dd = (__bridge dispatch_data_t)d;
             size_t sz = dispatch_data_get_size(dd);
             if (sz > 0 && sz <= 1024) {
                 unsigned char *buf = (unsigned char *)malloc(sz);
@@ -350,8 +350,8 @@ static id our_dataTask(id self, SEL _cmd, id requestOrURL, void (^handler)(NSDat
         }
     } @catch (NSException *e) {}
         if (_cmd == g_sel_url)
-        return g_orig_dataTaskURL ? ((id(*)(id, SEL, id, void*))g_orig_dataTaskURL)(self, _cmd, requestOrURL, handler) : nil;
-    return g_orig_dataTaskReq ? ((id(*)(id, SEL, id, void*))g_orig_dataTaskReq)(self, _cmd, requestOrURL, handler) : nil;
+        return g_orig_dataTaskURL ? ((id(*)(id, SEL, id, void*))g_orig_dataTaskURL)(self, _cmd, requestOrURL, (__bridge void *)handler) : nil;
+    return g_orig_dataTaskReq ? ((id(*)(id, SEL, id, void*))g_orig_dataTaskReq)(self, _cmd, requestOrURL, (__bridge void *)handler) : nil;
 }
 
 
@@ -437,12 +437,16 @@ static void policyblock_init(void) {
         "addPreferredProxy:agentUUID:withDomainFilter:",
         "addNetworkDiscoveryProxyAgent:with:",
     };
-    IMP imp = (IMP)stub_imp;
+    // POLICYBLOCK_ALLOW_TAKEOVER=1 → capture-only mode: leave the installers
+    // intact so NSP keeps diverting system traffic (flows to CDN edges visible
+    // on the wire), while the capture hooks stay armed.
+    int takeover = getenv("POLICYBLOCK_ALLOW_TAKEOVER") != NULL;
+    IMP imp = takeover ? NULL : (IMP)stub_imp;
     int blocked = 0;
     for (unsigned long i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
         SEL s = sel_registerName(sels[i]);
         Method m = class_getInstanceMethod(C, s);
-        if (m) { method_setImplementation(m, imp); blocked++; }
+        if (m && !takeover) { method_setImplementation(m, imp); blocked++; }
     }
 
     hook_method(objc_getClass("NSMutableURLRequest"), "setHTTPBody:",
