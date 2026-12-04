@@ -1220,3 +1220,15 @@ sec-ch-geohash        "wx4f"
    which would explain the 400 for our plain CONNECT.
 3. A device PAT (PrivacyPass) is needed for hop 1 — we cannot mint that
    offline; it must come from the keychain/live PAT store.
+
+**CONNECT-UDP implemented in our client** (`connect_udp: true` on Apple
+entries, `h3::ext::Protocol::CONNECT_UDP` extension — the h3 crate rejects
+`.header(":protocol")` as an invalid header name; the pseudo rides request
+extensions). The mask ingress now *responds* to our CONNECT-UDP
+(client-geohash/client-address headers) but returns **400**:
+the native hop-1 credential is the **PrivacyPass device PAT**
+(`AAKrYizK…` — PrivateAccessTokens chain), not the RSABSSA Apple token we
+hold. Hop 1 cannot be authenticated without a live PAT from the PAT store.
+
+The complete native protocol (§25) is now reproducible shape-for-shape
+except that one credential.

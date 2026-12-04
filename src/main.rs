@@ -157,7 +157,8 @@ fn build_pool(
                 rpk: true,
                 tls_pin: config::pin_spki(srv).ok().flatten(),
                 quic: true,
-                // §18: CONNECT uri = exit edge; the origin hop rides inside.
+                connect_udp: true,
+                // §25: CONNECT-UDP — egress edge+port live in :path.
                 connect_target: Some(exit_edge_host(servers, &exit)),
                 ..Default::default()
             });

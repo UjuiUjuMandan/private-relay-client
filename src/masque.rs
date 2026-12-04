@@ -37,6 +37,10 @@ pub struct Options {
     /// Authority for the CONNECT request. Apple ingress chains to the exit
     /// edge (CONNECT uri = egress edge, §18); CDN entries CONNECT the origin.
     pub connect_target: Option<String>,
+    /// Native NSP shape: CONNECT-UDP (RFC 9298) — :method CONNECT with
+    /// :protocol=connect-udp and :path=/.well-known/masque/udp/<egress>/port/,
+    /// capsule protocol on, egress in the path (§25).
+    pub connect_udp: bool,
 }
 
 impl Options {
@@ -1225,14 +1229,38 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
             origin.to_string()
         }
     });
-    let mut req = http::Request::builder()
-        .method("CONNECT")
-        .uri(format!("https://{target}"))
-        .header("priority", "i")
-        .header(
-            "proxy-authorization",
-            format!("{} token={}", o.scheme, o.token_b64),
+    let mut req = if o.connect_udp {
+        // Native NSP shape (§25): CONNECT-UDP — egress edge+port in :path,
+        // capsule protocol on, PAT-authenticated ingress hop. We mirror the
+        // shape with our own token (the real NSP uses a PrivacyPass PAT).
+        let path = format!(
+            "/.well-known/masque/udp/{}/",
+            o.connect_target.as_deref().unwrap_or(origin)
         );
+        http::Request::builder()
+            .method("CONNECT")
+            .uri(format!("https://{}{}", o.sni(), path))
+            // :protocol rides the request EXTENSIONS — the h3 crate picks it
+            // up for CONNECT methods (RFC 8441 §4); `.header(":protocol")`
+            // is rejected by the http crate as an invalid header name.
+            .extension(h3::ext::Protocol::CONNECT_UDP)
+            .header("proxy-quic-forwarding", "1")
+            .header("capsule-protocol", "?1")
+            .header("priority", "i")
+            .header(
+                "proxy-authorization",
+                format!("{} token={}", o.scheme, o.token_b64),
+            )
+    } else {
+        http::Request::builder()
+            .method("CONNECT")
+            .uri(format!("https://{target}"))
+            .header("priority", "i")
+            .header(
+                "proxy-authorization",
+                format!("{} token={}", o.scheme, o.token_b64),
+            )
+    };
     if let Some(g) = &o.geohash {
         req = req.header("sec-ch-geohash", format!("\"{g}\""));
     }
