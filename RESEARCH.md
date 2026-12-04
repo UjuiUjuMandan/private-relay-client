@@ -1257,8 +1257,8 @@ Machine boots to "Subscriber Unsupported Region" (direct CN IP). Full
 bypass chain, all verified live:
 
 1. **Signed payload**: `GET mask-api/v6_2/fetchConfigFile` with
-   `X-Mask-User-Tier: SUBSCRIBER_UNLIMITED` through a US egress
-   (`socks5h://nexus:1681` works — fetches 164 KB, sig ECDSA P-256
+   `X-Mask-User-Tier: SUBSCRIBER_UNLIMITED` through a non-CN egress
+   (any US-egress SOCKS5 proxy works — fetches 164 KB, sig ECDSA P-256
    verifies against `CN=com.porcupine.config.signing.prod` leaf, 19
    tier-2 policies). Split wrapper fields into
    `NSPConfiguration/ProxyConfigurationData` +

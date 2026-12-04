@@ -9,12 +9,13 @@ which fixes the Private Relay geolocation block on the *system* side — this
 project instead builds a client-side relay (no system takeover), and its token
 pipeline leans on PrivateRelayFix's defaults snapshot for config coherence.
 
-A Go CLI that tunnels TCP (and UDP-over-TCP) through Apple's Private Relay edges using
-MASQUE-style HTTP/2 CONNECT, authenticated with **bearer tokens exported from a
-subscribed Mac**. No macOS needed at runtime; any OS with a recent Go toolchain builds it.
+A Rust daemon (`relayd`) that tunnels TCP (and UDP-over-TCP) through Apple's
+Private Relay edges using MASQUE-style CONNECT, authenticated with **bearer
+tokens exported from a subscribed Mac**. No macOS needed at runtime; any OS
+with a recent Rust toolchain builds it.
 
 ```
-apps → SOCKS5 (:1080) → h2 CONNECT (PrivateToken/PrivacyToken) → relay edge → origin
+apps → SOCKS5 (18083) → CONNECT (PrivateToken/PrivacyToken) → relay edge → origin
 ```
 
 > **Research lineage.** The protocol was reverse-engineered independently in this
@@ -35,34 +36,41 @@ apps → SOCKS5 (:1080) → h2 CONNECT (PrivateToken/PrivacyToken) → relay edg
 | Piece | State |
 | --- | --- |
 | Config fetch/verify/parse (keyed, `X-Mask-User-Tier`) | ✅ `tools/fetch_config.py` |
-| RFC 7250 raw-public-key TLS pinning (h3) | ✅ verified live |
-| **h2 wire format** (CONNECT + `priority: i` + token header + `sec-ch-geohash`) | ✅ captured verbatim from Apple's own client |
-| **End-to-end tunnel** (h2 CONNECT → real TLS 1.3 → HTTP through relay) | ✅ proven (`tools/probes/h2tunnel_full.py`) |
+| RFC 7250 raw-public-key TLS pinning (h3 + vendored-rustls mimicry) | ✅ verified live |
+| **CONNECT wire format** (h2/h3 + token header + `sec-ch-geohash`) | ✅ captured verbatim from Apple's own client |
+| **End-to-end tunnel** (CONNECT → real TLS 1.3 → HTTP through relay) | ✅ proven daily (Fastly/Cloudflare/Akamai edges) |
 | Token bundle export from Mac (companion) | ✅ `tools/hooks/token_xpc.py` (xpc_data_create hook) → `tokens/bundle.json` |
-| Go client: SOCKS5 + h2 MASQUE | ✅ working (`relayd`) |
-| **Live end-to-end test of Go client** | ✅ **2026-11-30: example.com:443 tunneled via Fastly edge, inner TLS 1.3 + HTTP 200 through relay** |
+| **Rust client: SOCKS5 + MASQUE** | ✅ working (`relayd`) |
+| Single-launchd daemon (`relayd daemon`) | ✅ SOCKS5 + policyblock watcher + periodic goodconfig install |
+| Known-good config installer (pure Rust: fetch → ECDSA verify → bplist build → `defaults` import) | ✅ `src/goodconfig.rs` + `src/payload.rs` |
+| Binary-plist reader/writer | ✅ `src/bplist.rs` (validated against live NSP exports) |
 | Self-minting tokens off Apple hardware | ❌ **impossible** — issuance is gated on Secure Enclave attestation (mTLS client cert `PrivacyProxy-*-ucrt` for the TOKEN path; SE-signed BAA block for the BAA path). See RESEARCH.md §11. |
 
 ## Architecture
 
 ```
-Mac (companion, one-off)                    Any OS (this repo)
-┌─────────────────────────┐                ┌──────────────────────────────┐
-│ networkserviceproxy     │  bundle.json   │ relayd socks -l :1080        │
-│  → DP/file Keychain     │ ───────────▶   │   ├─ SOCKS5 (txthinking)     │
-│    (com.apple.          │  (tokens +     │   ├─ masque.Dial (h2 CONNECT)│
-│     networkserviceproxy)│   BAA cert)    │   └─ vendors: Fastly/CF/…    │
-└─────────────────────────┘                └──────────────────────────────┘
+subscribed Mac (token capture, one-off)         this machine
+┌──────────────────────────┐                    ┌──────────────────────────────────────┐
+│ networkserviceproxy      │  tokens/bundle.json│ relayd daemon  (one launchd job)     │
+│  → DP/file Keychain      │ ────────────────▶  │  ├─ SOCKS5 :18083 → MASQUE CONNECT   │
+│    (com.apple.           │  (tokens + BAA)    │  ├─ policy watcher: config.toml      │
+│     networkserviceproxy) │                    │  │   [policy].mode → POLICY env →    │
+└──────────────────────────┘                    │  │   NSP restart                     │
+      + policyblock.dylib (injected)            │  └─ goodconfig loop: fetch → verify  │
+         dumps token stores to the unified log  │      → build → install payload       │
+                                                 └──────────────────────────────────────┘
 ```
 
 Token flow: Apple issues tokens to the subscribed Mac (Secure Enclave-gated). Tokens are
 **bearer credentials** — redemption never checks the client. The Mac companion exports
-them; the relayd client spends them anywhere.
+them; the relayd client spends them anywhere. While NSP runs with `policyblock.dylib`
+injected, every activation re-dumps the token stores to the unified log, and the
+daemon hot-swaps them into its relay pool.
 
 ## Build & run
 
 ```sh
-go build -o relayd .            # GOPROXY=https://goproxy.cn,direct if behind GFW
+cargo build --release           # binary: target/release/relayd
 
 # 1) on the subscribed Mac (once per token rotation ~ daily):
 #    capture live tokens from NSP memory (~1 min):
@@ -71,15 +79,57 @@ sudo tools/fridaenv/bin/python tools/hooks/token_xpc.py &   # arms xpc_data_crea
 python3 tools/build_bundle.py /tmp/xpchook2.log tokens/bundle.json
 
 # 2) anywhere:
-./relayd tokens                          # inspect bundle
-./relayd test example.com:443 --vendor Fastly --geohash wx4f    # proven combo
-./relayd socks -l 127.0.0.1:1080 --vendor Fastly --geohash wx4f -v
-curl -x socks5h://127.0.0.1:1080 https://ipleak.net/json/
+./target/release/relayd tokens                  # inspect bundle
+./target/release/relayd test cp.cloudflare.com:443 --vendor CloudFlare --geohash wx4f
+./target/release/relayd socks --listen 127.0.0.1:18083 --vendor CloudFlare --geohash wx4f -v
+curl -x socks5h://127.0.0.1:18083 https://ipleak.net/json/
 ```
 
-Flags: `--config` (servers.json from `tools/fetch_config.py`), `--bundle` (token bundle),
-`--vendor` (Fastly | CloudFlare | Akamai), `--geohash` (4-char, e.g. `wx4f`),
-`--scheme` (force `PrivateToken`|`PrivacyToken`; default auto: PAT→PrivateToken, RSABSSA→PrivacyToken).
+If the requested vendor has no tokens in the bundle, relayd falls back to the CDN
+vendor with the most tokens (logged).
+
+## Daemon mode (the launchd job)
+
+```sh
+cp config.toml.example config.toml   # then edit paths/mode
+./target/release/relayd daemon       # config.toml is the single source of truth
+```
+
+```toml
+listen  = "127.0.0.1:18083"
+vendor  = "CloudFlare"     # CDN vendor for the pool
+geohash = "wx4f"
+
+[policy]
+mode  = "off"              # off | allow | pin
+dylib = "tools/policyblock/policyblock.dylib"
+```
+
+`[policy].mode` is live config: edit the file and the daemon applies it
+(`POLICY=<mode>` env in the GUI launchd domain — the daemon is itself a
+gui-session launchd job — then restarts `networkserviceproxy`).
+
+| mode | effect |
+| --- | --- |
+| `off` | block NSP takeover; any toggle-on flips straight back off (tier forced FREE) |
+| `allow` | capture-only; the system toggle works both ways |
+| `pin` | takeover pinned: the Settings toggle cannot turn it off (tier forced SUBSCRIBER) |
+
+The goodconfig loop (default every 30 min, only in `allow`/`pin`) fetches Apple's
+signed config **through the tunnel itself**, verifies the ECDSA P-256 signature,
+counts tier-2 policies, builds the `NSPConfiguration`/`NSPSignatureInfo` archives
+(pure-Rust binary-plist writer) and imports them with `defaults` — this is what
+makes the system-side Private Relay work in a non-supported region.
+
+launchd plist (KeepAlive, runs at load):
+
+```xml
+<key>ProgramArguments</key>
+<array>
+    <string>/path/to/private-relay-client/target/release/relayd</string>
+    <string>daemon</string>
+</array>
+```
 
 ## Wire format (summary; full detail in RESEARCH.md)
 
@@ -89,27 +139,37 @@ Flags: `--config` (servers.json from `tools/fetch_config.py`), `--bundle` (token
   `priority: i`, `proxy-authorization: PrivateToken token=<b64url>` (Apple PAT, ingress hop)
   or `PrivacyToken token=<b64url>` (vendor RSABSSA token on vendor egress), optional `sec-ch-geohash: "xxxx"`
 - `:status: 200` (+ `proxy-status: <vendor>; next-hop="…"`) → raw bidirectional DATA
+- Apple ingress (two-hop `--entry apple`) rides QUIC/h3 with RFC 7250 RPK only;
+  CDN edges (Fastly/Cloudflare/Akamai) are single-hop CONNECT.
 
 ## Repo layout
 
 ```
-main.go                 CLI (cobra): socks / tokens / test
-internal/masque/        h2 MASQUE dialer (RFC 7540 framing + hpack)
-internal/config/        servers.json (vendor edges + RPK pins + blind-sig keys)
-internal/tokens/        token bundle format
-tools/fetch_config.py   config fetch + verify + parse
+src/main.rs             CLI: socks / daemon / tokens / test
+src/masque.rs           h2/h3 MASQUE dialer (single-hop + chained two-hop)
+src/socks.rs            SOCKS5 front-end (CONNECT + UDP ASSOCIATE)
+src/config.rs           servers.json (vendor edges + RPK pins)
+src/tokens.rs           token bundle format + vendor fallback
+src/daemon.rs           daemon loops: policy watcher + goodconfig schedule
+src/goodconfig.rs       config fetch → verify → healthy-check → install
+src/payload.rs          NSPConfiguration/NSPSignatureInfo archive builder
+src/bplist.rs           binary-plist reader/writer (roundtrip-verified)
+src/conf.rs             config.toml (serde)
+tools/fetch_config.py   standalone config fetch + verify + parse
 tools/hooks/token_xpc.py Mac in-memory token capture (xpc_data_create hook)
-tools/build_bundle.py    hook log → vendor-attributed bundle.json
+tools/build_bundle.py   hook log → vendor-attributed bundle.json
 tools/mint_tokens.py    RSABSSA blind + fetchAuthTokens client (works up to the SE wall)
-tools/probes/           all wire PoCs (h2tunnel_full.py = end-to-end proof)
+tools/policyblock/      DYLD_INSERT dylib: env1/2/3 takeover control for NSP
+tools/probes/           wire PoCs (historic)
 research/               captures, papers (mobihoc25_privacy_promises_unmasked.pdf)
-RESEARCH.md             full protocol notes §1–11
+RESEARCH.md             full protocol notes
+internal/login/         Go RSABSSA core (RFC 9474) — still used by mint tooling
 ```
 
 ## Notes & limits
 
 - Tokens rotate ~daily; re-export from the Mac when `relayd tokens` shows stale expiry.
-- h3/QUIC ingress (RFC 7250 RPK) is decoded but not implemented; the h2 TCP path is
-  the one Apple itself falls back to and is fully supported here.
 - Geolocation follows the token's issuing region + optional `--geohash` hint.
 - Not affiliated with Apple; requires an existing iCloud+ subscription (token issuance).
+- The system-side half (NSP payload, tier forcing, policyblock) only ever runs on the
+  subscribed Mac; the SOCKS5 client itself is platform-independent.
