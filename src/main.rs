@@ -3,7 +3,7 @@
 //! SOCKS5 front-end -> MASQUE CONNECT -> relay edge -> origin. Tokens and the
 //! edge list come from tokens/bundle.json + servers.json (see RESEARCH.md).
 
-use relayd::{config, masque, socks, tls, tokens};
+use relayd::{config, daemon, goodconfig, masque, socks, tls, tokens};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -74,6 +74,38 @@ enum Cmd {
     Tokens {
         #[arg(long, default_value = "tokens/bundle.json")]
         bundle: String,
+    },
+    /// Single launchd job: SOCKS5 + policyblock mode watcher +
+    /// periodic goodconfig install (replaces local.pb.envset +
+    /// local.goodconfig).
+    Daemon {
+        #[arg(long, default_value = "127.0.0.1:18083")]
+        listen: String,
+        #[arg(long, default_value = "servers.json")]
+        config: String,
+        #[arg(long, default_value = "tokens/bundle.json")]
+        bundle: String,
+        #[arg(long, default_value = "CloudFlare")]
+        vendor: String,
+        #[arg(long)]
+        entry: Option<String>,
+        #[arg(long)]
+        exit: Option<String>,
+        #[arg(long, default_value = "")]
+        geohash: String,
+        #[arg(long, default_value = "tools/policyblock/mode")]
+        mode_file: String,
+        /// goodconfig install period, seconds
+        #[arg(long, default_value_t = 1800)]
+        interval: u64,
+        /// GUI session uid that owns NSP
+        #[arg(long, default_value_t = 501)]
+        uid: u32,
+        #[arg(short, long)]
+        verbose: bool,
+        /// token bundle refresh period, seconds (0 = off)
+        #[arg(long, default_value_t = 6 * 3600)]
+        refresh: u64,
     },
 }
 
@@ -368,6 +400,50 @@ struct SocksArgs {
 
 use tokio::net::TcpListener;
 
+struct DaemonArgs {
+    listen: String,
+    config: String,
+    bundle: String,
+    vendor: String,
+    entry: Option<String>,
+    exit: Option<String>,
+    geohash: String,
+    mode_file: String,
+    interval: u64,
+    uid: u32,
+    verbose: bool,
+    refresh: u64,
+}
+
+async fn run_daemon(a: DaemonArgs) -> Result<()> {
+    // policy loop on a blocking thread (file poll + launchctl calls)
+    let dargs = daemon::Args {
+        mode_file: a.mode_file.clone(),
+        socks_listen: a.listen.clone(),
+        interval: std::time::Duration::from_secs(a.interval),
+        uid: a.uid,
+    };
+    std::thread::spawn(move || {
+        if let Err(e) = daemon::run(dargs) {
+            log::error!("daemon loop exited: {e}");
+        }
+    });
+    // socks front-end in front (this returns on shutdown)
+    run_socks(SocksArgs {
+        listen: a.listen,
+        config: a.config,
+        bundle: a.bundle,
+        vendor: a.vendor,
+        entry: a.entry,
+        exit: a.exit,
+        geohash: a.geohash,
+        h3: false,
+        verbose: a.verbose,
+        refresh: a.refresh,
+    })
+    .await
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -418,6 +494,36 @@ async fn main() -> Result<()> {
                 exit,
                 geohash,
                 h3,
+                verbose,
+                refresh,
+            })
+            .await
+        }
+        Cmd::Daemon {
+            listen,
+            config,
+            bundle,
+            vendor,
+            entry,
+            exit,
+            geohash,
+            mode_file,
+            interval,
+            uid,
+            verbose,
+            refresh,
+        } => {
+            run_daemon(DaemonArgs {
+                listen,
+                config,
+                bundle,
+                vendor,
+                entry,
+                exit,
+                geohash,
+                mode_file,
+                interval,
+                uid,
                 verbose,
                 refresh,
             })
