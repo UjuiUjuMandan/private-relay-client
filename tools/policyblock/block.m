@@ -90,6 +90,30 @@ static void load_goodcfg(void) {
 // ---- policy block ----
 static void stub_imp(id self, SEL _cmd, id a, id b, id c) { }
 
+// ---- tier force: rewrite any tier arg to 2 (SUBSCRIBER) ----
+static IMP g_orig_setUserTier = NULL, g_orig_setUserTier2 = NULL, g_orig_setUserPrefTier = NULL;
+static id our_force2(id val) {
+    if (!val) return val;
+    @try {
+        if ([val isKindOfClass:[NSNumber class]]) {
+            long long n = [(NSNumber *)val longLongValue];
+            if (n != 2) {
+                wline("TIERF", (const unsigned char *)"force2", 6);
+                return [NSNumber numberWithLongLong:2];
+            }
+        }
+    } @catch (NSException *e) {}
+    return val;
+}
+static void our_setTier(id self, SEL _cmd, id val) {
+    id v = our_force2(val);
+    IMP o = g_orig_setUserTier;
+    if (_cmd == sel_registerName("setProxyAccountType:")) o = g_orig_setUserTier2;
+    else if (_cmd == sel_registerName("setUserPreferredTier:")) o = g_orig_setUserPrefTier;
+    if (o) ((void(*)(id, SEL, id))o)(self, _cmd, v);
+    else ((void(*)(id, SEL, id))objc_msgSend)(self, _cmd, v);
+}
+
 // ---- setHTTPBody swizzle ----
 static IMP g_orig_setHTTPBody = NULL;
 static void our_setHTTPBody(id self, SEL _cmd, NSData *body) {
@@ -340,7 +364,7 @@ static id our_dataTask(id self, SEL _cmd, id requestOrURL, void (^handler)(NSDat
                     if (handler) {
                         id err = ((id(*)(id, SEL, id, long, id))objc_msgSend)(
                             objc_getClass("NSError"), sel_registerName("errorWithDomain:code:userInfo:"),
-                            @"NSURLErrorDomain", (long)-1009, nil);
+                            @"NSURLErrorDomain", (long)-1001, nil);
                         handler(nil, nil, err);
                     }
                     wline("CFGFAIL", (const unsigned char *)"fetch", 5);
@@ -447,6 +471,15 @@ static void policyblock_init(void) {
         SEL s = sel_registerName(sels[i]);
         Method m = class_getInstanceMethod(C, s);
         if (m && !takeover) { method_setImplementation(m, imp); blocked++; }
+    }
+
+    // region-lock force: the subscription completion downgrades UserTier /
+    // proxyAccountType to FREE (1) even when canUse=true. Force 2.
+    Class cfgCls = objc_getClass("NSPConfiguration");
+    if (cfgCls) {
+        hook_method(cfgCls, "setUserTier:", (IMP)our_setTier, &g_orig_setUserTier);
+        hook_method(cfgCls, "setProxyAccountType:", (IMP)our_setTier, &g_orig_setUserTier2);
+        hook_method(cfgCls, "setUserPreferredTier:", (IMP)our_setTier, &g_orig_setUserPrefTier);
     }
 
     hook_method(objc_getClass("NSMutableURLRequest"), "setHTTPBody:",
