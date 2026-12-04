@@ -24,3 +24,4 @@ research/
 .DS_Store
 target/
 config.toml
+.cargo-ok

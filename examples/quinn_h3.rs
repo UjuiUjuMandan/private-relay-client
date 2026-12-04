@@ -104,6 +104,17 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    if let Some(pr) = std::env::var("PROTOCOL").ok().filter(|v| !v.is_empty()) {
+        if pr == "connect-udp" {
+            http_req.extensions_mut().insert(h3::ext::Protocol::CONNECT_UDP);
+            http_req.headers_mut().remove("protocol");
+            // path becomes the udp template
+            let tgt = std::env::var("UDP_TARGET").unwrap_or_else(|_| "cp4.cloudflare.com:443".into());
+            let path = format!("/.well-known/masque/udp/{}/", tgt);
+            *http_req.uri_mut() = format!("https://{}{}", std::env::var("UDP_AUTH").unwrap_or_else(|_| "us-pst.exp.fastly-masque.net".into()), path).parse().unwrap();
+        }
+    }
+
     if std::env::var("NO_REQ").is_ok() {
         println!("control+settings only; idling 15s");
         tokio::time::sleep(std::time::Duration::from_secs(15)).await;

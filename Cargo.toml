@@ -60,6 +60,7 @@ name = "mask_h2"
 
 [patch.crates-io]
 rustls = { path = "vendor/rustls" }
+h3 = { path = "vendor/h3" }
 
 [[example]]
 name = "fastly_sync"
