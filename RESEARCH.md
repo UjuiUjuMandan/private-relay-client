@@ -1312,3 +1312,14 @@ the frida PAT hooks alone are the stable channel. Runner must be root
 `akamai-pat`) keeps exactly one root runner attached to the current
 NSP pid and re-arms on respawn. Akitain PAT mint = at agent-init when
 Akamai-only PreferredPaths are active (guard payload good.plist).
+
+**Mode switching (off/allow/pin):** the takeover mode is decided in the
+dylib constructor from env vars, which only exist at process spawn →
+**NSP must be restarted after every mode change**. env.sh now does the
+full sequence: write mode file → kick `gui/501/local.pb.envset` (runs
+env.sh inside the GUI domain — `launchctl setenv` from an SSH shell
+lands in the WRONG launchd) → restart NSP. Debug lesson: two builds
+silently failed (undeclared `g_takeover` after the revert) and left the
+old binary in place — ALWAYS check clang's exit status, and verify the
+constructor log line (`blocked N installers` / `pin=N takeover=N`)
+matches the expected mode before blaming NSP.
