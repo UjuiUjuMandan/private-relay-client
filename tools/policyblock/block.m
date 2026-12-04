@@ -287,7 +287,11 @@ static void cstr_from_cf(void *cf, char *out, size_t outlen) {
 static void dump_kc_dict(CFDictionaryRef d, CFIndex idx) {
     CFStringRef svce = (CFStringRef)CFDictionaryGetValue(d, CFSTR("svce"));
     char svc[128]; cstr_from_cf(svce, svc, sizeof(svc));
-    if (!strstr(svc, "ProxyToken") && !strstr(svc, "networkserviceproxy")) return;
+    char svc_l[128];
+    snprintf(svc_l, sizeof(svc_l), "%s", svc);
+    for (char *p = svc_l; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
+    if (!strstr(svc_l, "proxytoken") && !strstr(svc_l, "networkserviceproxy") &&
+        !strstr(svc_l, "privateaccesstokens")) return;
     CFStringRef acct = (CFStringRef)CFDictionaryGetValue(d, CFSTR("acct"));
     CFDataRef data = (CFDataRef)CFDictionaryGetValue(d, CFSTR("r_Data"));
     char acc[128]; cstr_from_cf(acct, acc, sizeof(acc));
@@ -461,16 +465,32 @@ static void policyblock_init(void) {
         "addPreferredProxy:agentUUID:withDomainFilter:",
         "addNetworkDiscoveryProxyAgent:with:",
     };
-    // POLICYBLOCK_ALLOW_TAKEOVER=1 → capture-only mode: leave the installers
-    // intact so NSP keeps diverting system traffic (flows to CDN edges visible
-    // on the wire), while the capture hooks stay armed.
+    // Takeover control:
+    //   (unset)                 → ENV 1: block takeover (stub the 4 installers)
+    //   POLICYBLOCK_ALLOW_TAKEOVER=1 → ENV 2: capture-only, installers intact
+    //   POLICYBLOCK_PIN_TAKEOVER=1   → ENV 3: installers intact AND the
+    //     remove*/disable paths stubbed, so the Settings toggle cannot turn
+    //     takeover off once enabled.
     int takeover = getenv("POLICYBLOCK_ALLOW_TAKEOVER") != NULL;
+    int pin = getenv("POLICYBLOCK_PIN_TAKEOVER") != NULL;
     IMP imp = takeover ? NULL : (IMP)stub_imp;
     int blocked = 0;
     for (unsigned long i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
         SEL s = sel_registerName(sels[i]);
         Method m = class_getInstanceMethod(C, s);
         if (m && !takeover) { method_setImplementation(m, imp); blocked++; }
+    }
+    if (pin && takeover) {
+        static const char *removes[] = {
+            "removePreferredProxy:apply:",
+            "removeObliviousProxyAgent:forHostname:apply:",
+            "removeProxiedContentAgent:apply:",
+            "removePolicyWithID:",
+        };
+        for (unsigned long i = 0; i < sizeof(removes) / sizeof(removes[0]); i++) {
+            Method m = class_getInstanceMethod(C, sel_registerName(removes[i]));
+            if (m) { method_setImplementation(m, (IMP)stub_imp); blocked++; }
+        }
     }
 
     // region-lock force: the subscription completion downgrades UserTier /
