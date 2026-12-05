@@ -366,7 +366,7 @@ h2/TCP sessions to a relay edge multiplex **two CONNECT styles**:
 | Apple→Fastly, **h3** | ✅ 200 + `next-hop fastly:2495` + real origin flight |
 | Apple→CF, **h3** | ⚠ CONNECT 200 + next-hop CF:443, but the raw pipe hits CF's TLS:443 (CF masque is QUIC-only) → structurally unsupported this way |
 | Apple→Akamai, **h3** | ✖ chained to the same refusing Akamai edge state |
-| Apple ingress, **h2** entry | ✖ the TCP/443 gateway is a different service (`AppleHttpServer` 400s CONNECT) |
+| Apple ingress, **h2** entry | ✅ (Dec 5, 16:24) ingress is NOT a different service: the 400 came from `:authority`=origin. The h2 ingress CONNECT must target the **egress edge** (`:authority`=exit edge host:port) carrying the Apple PAT — exactly the h3 chained shape (`dial_chained` h2 hop-1 via `tls_to_edge`). UDP-block fallback proven by NSP live (SNI `mask.icloud.com`, ALPN h2, PQ keyshare X25519MLKEM768). End-to-end: ingress CONNECT 200 → inner TLS to CF edge → h2 CONNECT to origin with CF token → real origin flight (204). |
 
 All three ✖/⚠ cells are **edge-side**: our bytes are accepted at the
 transport layer and refused at the relay layer (the archived Go client

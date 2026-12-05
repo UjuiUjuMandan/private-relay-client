@@ -191,3 +191,19 @@ hookNwFn('nw_http_fields_append', 'nwapp');
     });
     send('[h3cap] hooked reqctor');
 })();
+
+// nw_endpoint_create_host(host, port) — every dial target incl. SNI
+(function () {
+    const a = g('nw_endpoint_create_host');
+    if (!a) { send('[h3cap] ep_host: not found'); return; }
+    Interceptor.attach(a, {
+        onEnter(args) {
+            try {
+                const h = readArg(args[0]);
+                const p = readArg(args[1]);
+                if (h) send('[dial] ' + h + (p ? ':' + p : ''));
+            } catch (e) {}
+        }
+    });
+    send('[h3cap] hooked ep_host');
+})();

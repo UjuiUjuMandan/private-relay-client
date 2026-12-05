@@ -245,10 +245,13 @@ impl AsyncWrite for Tunnel {
 }
 
 /// Dial the relay edge and open one CONNECT tunnel to `origin`.
-pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
-    if o.quic {
-        return dial_quic(o, origin).await;
-    }
+/// TLS handshake to the entry edge (RPK or CA config per Options), with the
+/// post-handshake drive that keeps tokio-rustls from stranding the client
+/// flight. Shared by dial() (h2 entry) and dial_chained() (h2 ingress hop).
+async fn tls_to_edge<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    tcp: S,
+    o: &Options,
+) -> Result<tokio_rustls::client::TlsStream<S>> {
     let sni = o.sni();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut cfg = if o.rpk {
@@ -262,10 +265,6 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
     }
 
     let connector = TlsConnector::from(Arc::new(cfg));
-    let tcp = TcpStream::connect(&o.host)
-        .await
-        .with_context(|| format!("dial {}", o.host))?;
-    tcp.set_nodelay(true).ok();
     let name = ServerName::try_from(sni.clone()).with_context(|| format!("sni {sni}"))?;
     let mut tls = connector
         .connect(name, tcp)
@@ -294,6 +293,18 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
             bail!("relay {} negotiated {:?}, want h2", o.host, proto);
         }
     }
+    Ok(tls)
+}
+
+pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
+    if o.quic {
+        return dial_quic(o, origin).await;
+    }
+    let tcp = TcpStream::connect(&o.host)
+        .await
+        .with_context(|| format!("dial {}", o.host))?;
+    tcp.set_nodelay(true).ok();
+    let mut tls = tls_to_edge(tcp, o).await?;
 
     // client preface + SETTINGS (enable connect protocol, 1 MiB windows)
     let mut settings = Vec::with_capacity(36);
@@ -1347,12 +1358,33 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
 /// egress-side pipe (probe-verified, §18/§19: the origin's TLS flight comes
 /// back over it). The exit token rides the ingress CONNECT as scheme2.
 pub async fn dial_chained(o: &Options, origin: &str) -> Result<Tunnel> {
-    let mut ingress = dial_quic(o, origin).await?;
     let egress_host_port = o
         .connect_target
         .clone()
         .ok_or_else(|| anyhow::anyhow!("chained dial needs connect_target"))?;
     let egress_host = host_of(&egress_host_port);
+
+    // hop 1: ingress transport. QUIC/h3 by default; TCP/h2 when the pool
+    // forces h2 (UDP blocked — NSP does exactly this to Apple ingress).
+    let mut ingress = if o.quic {
+        dial_quic(o, origin).await?
+    } else {
+        // h2 ingress hop: TLS to the ingress edge (RPK), then a CONNECT to
+        // the *egress* edge carrying the ingress (Apple PAT) token.
+        let tcp = TcpStream::connect(&o.host)
+            .await
+            .with_context(|| format!("dial {}", o.host))?;
+        tcp.set_nodelay(true).ok();
+        let tls = tls_to_edge(tcp, o).await?;
+        let mut hop = Options {
+            host: o.host.clone(),
+            server_name: o.server_name.clone(),
+            scheme: o.scheme.clone(),
+            token_b64: o.token_b64.clone(),
+            ..Default::default()
+        };
+        h2_dial_over(tls, &mut hop, &egress_host_port).await?
+    };
 
     // TLS to the egress edge across the ingress pipe — CF's masque edges
     // require the RFC 7250 RPK offer; Akamai's masque takes the Go-mimicry hello.

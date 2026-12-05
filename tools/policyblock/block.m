@@ -469,8 +469,7 @@ static id our_dataTask(id self, SEL _cmd, id requestOrURL, void (^handler)(NSDat
 
 
 // arm64e-safe hook: method_setImplementation returns the ORIGINAL IMP
-// re-signed for plain function-pointer calls (blraaz, zero discriminator).
-// Capturing via method_getImplementation instead yields a method-IMP-signed
+// re-signed for plain function-pointer calls (blraaz, zero discriminator).// Capturing via method_getImplementation instead yields a method-IMP-signed
 // pointer whose auth FAILS in a blraaz — the PAC crash we chased all night.
 static int g_hooked = 0;
 static IMP hook_method(Class c, const char *selName, IMP shim, IMP *store) {
@@ -544,6 +543,10 @@ static void policyblock_init(void) {
     Class C = objc_getClass("NSPPrivacyProxyPolicyHandler");
     if (!C) return;
 
+    // Network.framework's TLS honours SSLKEYLOGFILE (session keys in
+    // NSSCH format) — lets us decrypt NSP's h2/h3 data plane in
+    // Wireshark/tshark. Set before any session is created.
+    setenv("SSLKEYLOGFILE", "/tmp/nspkeys.log", 1);
     // Takeover control — single env var:
     //   POLICY=allow → ENV 2: capture-only, everything intact
     //   POLICY=pin   → ENV 3: remove*/disable paths stubbed (the

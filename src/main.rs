@@ -200,10 +200,11 @@ fn build_pool_inner(
                 scheme2: Some(scheme_for(ex).to_string()),
                 token2_b64: Some(ex.b64.clone()),
                 geohash: (!geohash.is_empty()).then(|| geohash.to_string()),
-                // Apple ingress is h3/RPK-only; mask-h2 h2 fallback is dead.
+                // Apple ingress h3 is RPK; h2 (TCP, UDP-block fallback — NSP
+                // proven Dec 5) uses the same host. --h3 selects transport.
                 rpk: true,
                 tls_pin: config::pin_spki(srv).ok().flatten(),
-                quic: true,
+                quic: h3,
                 connect_udp: false, // requires a live PrivacyPass device PAT (§25); plain CONNECT works today
                 // §25: CONNECT-UDP — egress edge+port live in :path.
                 connect_target: Some(exit_edge_host(servers, &exit)),
