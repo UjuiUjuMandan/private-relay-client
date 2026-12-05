@@ -67,6 +67,38 @@ them; the relayd client spends them anywhere. While NSP runs with `policy.dylib`
 injected, every activation re-dumps the token stores to the unified log, and the
 daemon hot-swaps them into its relay pool.
 
+## Requirements: SIP + AMFI must be disabled
+
+The system-side half of this project (everything that touches
+`networkserviceproxy`) requires **SIP disabled and AMFI boot-arg
+disabled** (`csrutil disable` + `sudo nvram boot-args="amfi_get_out_of_my_way=0x1"`
+in recoveryOS):
+
+1. **DYLD_INSERT_LIBRARIES into a platform binary.** `policy.dylib` is
+   injected into `networkserviceproxy` — a SIP-protected Apple platform
+   binary. With SIP/AMFI on, dyld refuses the insert (restricted
+   entitlements + library validation), silently or with an abort. The
+   whole system-side feature set — tier forcing, the pf-detection
+   stub, token-store capture, FETCHFAIL, geohash override — rides this
+   injection.
+2. **Invalid (unsigned/ad-hoc) code injection.** The dylib is ad-hoc
+   signed; AMFI's library validation rejects ad-hoc code in
+   Apple-signed processes. `codesign --force --sign -` is not enough
+   with AMFI on.
+3. **`defaults import` into NSP's domain.** The goodconfig install
+   writes NSP's prefs domain from an unprivileged helper while NSP is
+   dead. With the stock sandbox/reference-validation posture the write
+   path is denied (the observed EPERM class), and NSP's own
+   sandbox denies file writes outright — the whole install flow
+   (our payload instead of Apple's) depends on the relaxed checks.
+
+The **client half** (relayd's SOCKS5/MASQUE tunnel, token spending) has
+no such requirement and runs on any machine — only the Mac-side system
+takeover needs the disabled SIP/AMFI. Consequence: with SIP enabled,
+NSP runs unmodified and the relay **divert** cannot be redirected,
+pinned, or kept alive; the daemon's system-side modes degrade to
+no-ops while the client keeps working.
+
 ## Build & run
 
 ```sh
@@ -145,38 +177,6 @@ disabled, then fresh spawn).
 mDNSResponder (dnssd) and **ignores `/etc/hosts`** — pinning must happen
 in the DNS the router serves (dnsmasq), e.g.
 `address=/mask-api.icloud.com/<sni-proxy-ip>` on the router.
-
-## Requirements: SIP + AMFI must be disabled
-
-The system-side half of this project (everything that touches
-`networkserviceproxy`) requires **SIP disabled and AMFI boot-arg
-disabled** (`csrutil disable` + `sudo nvram boot-args="amfi_get_out_of_my_way=0x1"`
-in recoveryOS):
-
-1. **DYLD_INSERT_LIBRARIES into a platform binary.** `policy.dylib` is
-   injected into `networkserviceproxy` — a SIP-protected Apple platform
-   binary. With SIP/AMFI on, dyld refuses the insert (restricted
-   entitlements + library validation), silently or with an abort. The
-   whole system-side feature set — tier forcing, the pf-detection
-   stub, token-store capture, FETCHFAIL, geohash override — rides this
-   injection.
-2. **Invalid (unsigned/ad-hoc) code injection.** The dylib is ad-hoc
-   signed; AMFI's library validation rejects ad-hoc code in
-   Apple-signed processes. `codesign --force --sign -` is not enough
-   with AMFI on.
-3. **`defaults import` into NSP's domain.** The goodconfig install
-   writes NSP's prefs domain from an unprivileged helper while NSP is
-   dead. With the stock sandbox/reference-validation posture the write
-   path is denied (the observed EPERM class), and NSP's own
-   sandbox denies file writes outright — the whole install flow
-   (our payload instead of Apple's) depends on the relaxed checks.
-
-The **client half** (relayd's SOCKS5/MASQUE tunnel, token spending) has
-no such requirement and runs on any machine — only the Mac-side system
-takeover needs the disabled SIP/AMFI. Consequence: with SIP enabled,
-NSP runs unmodified and the relay **divert** cannot be redirected,
-pinned, or kept alive; the daemon's system-side modes degrade to
-no-ops while the client keeps working.
 
 The goodconfig loop (default every 30 min, only in `proxy`/`pin`) fetches Apple's
 signed config **through the tunnel itself**, verifies the ECDSA P-256 signature,
