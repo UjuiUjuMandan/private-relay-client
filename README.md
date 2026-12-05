@@ -57,21 +57,24 @@ tokens in `tokens/bundle.json`:
 | **Cloudflare → Cloudflare, h3** (UDP 443) | ✅✅ best | 200 + `proxy-status` + real origin flight; repeatable |
 | **Cloudflare → Cloudflare, h2** (TCP 443) | ✅ | repeatable |
 | **Fastly → Fastly, h2** (TCP 2495) | ✅ | 200 + real origin flight |
-| **Apple ingress → Fastly, h3** (chained two-hop) | ✅ | 200 + `next-hop fastly:2495` |
-| **Apple ingress → egress, h2** (chained two-hop, TCP) | ✅ | the UDP-block fallback NSP itself uses (Apple PAT on hop-1) |
-| Apple ingress → Apple-native relay | ⚠ not implemented in relayd | NSP's own default (`apple-relay.apple.com` / `apple-native-relay.apple.com`, egress `2a09:bac`); tokens exist in the bundle (`Apple_Relay`/`Apple_Native_Relay` stores) but `build_pool` only chains to fastly/cloudflare/akamai |
-| Fastly → Fastly, h3 (UDP 2495) | ❌ | edge closes any CONNECT (`H3_GENERAL_PROTOCOL_ERROR`) — no h3 CONNECT service |
-| Akamai → Akamai, h2 / h3 | ❌ | edge accepts the session but refuses CONNECT (token-gated edge state) |
-| Apple ingress → Akamai, h3 | ❌ | same refusing Akamai edge state |
+| **Fastly → Fastly, h3** (UDP 2495) | ❌ | edge closes any CONNECT (`H3_GENERAL_PROTOCOL_ERROR`) — no h3 CONNECT service |
+| **Akamai → Akamai, h2** | ❌ | edge accepts the h2 session (TLS + SETTINGS + WU ack) but drops the CONNECT — token-gated edge state |
+| **Akamai → Akamai, h3** (UDP 443) | ❌ | CONNECT → 400 with an empty header block, for ANY method (GET too, no token), while the identical GET on cp4 answers 403 → edge-side h3 request-path gate |
+| **Apple → Apple-native, h2** (chained) | ⚠ not implemented | NSP's own default (`apple-relay.apple.com` / `apple-native-relay.apple.com`, egress `2a09:bac`); both `Apple_Relay`/`Apple_Native_Relay` token stores ship in the bundle but `build_pool` doesn't chain to them yet |
+| **Apple → Apple-native, h3** (chained) | ⚠ not implemented | same as above over the QUIC/h3 ingress |
+| **Apple → Akamai, h2** (chained) | ? untested | expected ❌ — the same token-gated Akamai edge state that refuses the h3 chain; hop-1 auth is the Apple PAT either way |
+| **Apple → Akamai, h3** (chained) | ❌ | chained to the refusing Akamai edge state |
+| **Apple → Cloudflare, h2** (chained) | ✅ | verified end-to-end: h2 ingress CONNECT cp4 → inner TLS (RPK) → h2 CONNECT origin (CF token) → real origin flight (204). The UDP-block fallback NSP itself uses |
+| **Apple → Cloudflare, h3** (chained) | ⚠ | CONNECT 200 + next-hop CF:443, but the raw pipe hits CF's TLS:443 (CF masque is QUIC-only) → structurally unsupported this way |
+| **Apple → Fastly, h2** (chained) | ? untested | expected ✅ — the h2 chain is vendor-agnostic (hop-1 Apple PAT, inner leg = vendor edge + vendor PAT); one kickstart away from verification |
+| **Apple → Fastly, h3** (chained) | ✅ | 200 + `next-hop fastly:2495` + real origin flight |
 
 Practical picks (`--vendor` / `--entry apple --exit <vendor>`):
 - `--vendor CloudFlare` — the default; h3 single-hop, most reliable
 - `--vendor Fastly` — h2 over TCP 2495 (`Fastly_OHTTP_Relay` PAT store)
-- `--entry apple --exit fastly` — the chained two-hop with Apple PAT ingress
-- Apple-native egress (NSP's default, seen as `2a09:bac`) is the one
-  relayd route **not implemented** — the `--entry apple` branch always
-  chains to a CDN exit; adding an Apple→Apple-native cell would close
-  the last gap (both token stores already ship in the bundle).
+- `--entry apple --exit fastly|cloudflare` — the chained two-hop with Apple PAT ingress (h3 or the h2 fallback)
+- Apple → Apple-native is the one **unimplemented** route (NSP's own
+  default, egress `2a09:bac`) — closing it completes full NSP parity.
 
 Full protocol-level detail (including the edge-side failure signatures)
 in RESEARCH.md §11.
