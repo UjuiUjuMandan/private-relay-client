@@ -110,7 +110,7 @@ interval = 1800  # goodconfig install period, seconds
 refresh  = 21600  # token bundle refresh, seconds (0 = off)
 
 [policy]
-mode  = "pin"      # off | allow | pin
+mode  = "direct"   # off | direct | proxy | pin (full table below)
 dylib = "tools/policy/policy.dylib"
 
 # Route for the goodconfig config download (optional).
@@ -121,16 +121,32 @@ dylib = "tools/policy/policy.dylib"
 ```
 
 `[policy].mode` is live config: edit the file and the daemon applies it
-(`POLICY=<mode>` env in the GUI launchd domain — the daemon is itself a
-gui-session launchd job — then restarts `networkserviceproxy`).
+(`POLICY=<mode>` + `POLICY_FETCHFAIL` env in the GUI launchd domain —
+the daemon is itself a gui-session launchd job — then restarts
+`networkserviceproxy` in the documented order: job disabled → SIGTERM →
+import → enable → fresh spawn).
 
 | mode | effect |
 | --- | --- |
-| `off` | block NSP takeover; any toggle-on flips straight back off (tier forced FREE) |
-| `allow` | capture-only; the system toggle works both ways |
-| `pin` | takeover pinned: the Settings toggle cannot turn it off (tier forced SUBSCRIBER) |
+| `off` | no config install; divert **never** (tier forced FREE); Settings toggle **always OFF**; NSP's own refetch fails |
+| `direct` | config fetched **directly** (no proxy route) — the fetch source IP decides the region (CN source → CN-CST config, 0 tier-2 policies → native **Not Supported**); toggle left as is; NSP's own refetch **works** |
+| `proxy` | config fetched **through a proxy** route (supported-region source → e.g. US-PST config → **Active**); toggle left as is; NSP's own refetch **fails** (keeps the installed config) |
+| `pin` | same install as `proxy`; the divert is **pinned** (remove* paths stubbed) and the Settings toggle **cannot turn it off** (Disabled-report stubbed) |
 
-The goodconfig loop (default every 30 min, only in `allow`/`pin`) fetches Apple's
+The `direct` → `proxy` pair is the **region-lock bypass**: flip from
+`direct` (Not Supported) to `proxy` and NSP goes Active with the
+supported-region config — NSP's own fetch through whatever DNS path you
+pin (`mask-api.icloud.com`), no manual toggle needed.
+`tools/goodconfig/force_nsp_refetch.sh` forces NSP to re-fetch its
+config on demand (delete the stored config while the NSP job is
+disabled, then fresh spawn).
+
+**Note on NSP's resolver:** `networkserviceproxy` resolves through
+mDNSResponder (dnssd) and **ignores `/etc/hosts`** — pinning must happen
+in the DNS the router serves (dnsmasq), e.g.
+`address=/mask-api.icloud.com/<sni-proxy-ip>` on the router.
+
+The goodconfig loop (default every 30 min, only in `proxy`/`pin`) fetches Apple's
 signed config **through the tunnel itself**, verifies the ECDSA P-256 signature,
 counts tier-2 policies, builds the `NSPConfiguration`/`NSPSignatureInfo` archives
 (pure-Rust binary-plist writer) and imports them with `defaults` — this is what
@@ -185,6 +201,15 @@ internal/login/         Go RSABSSA core (RFC 9474) — still used by mint toolin
 
 - Tokens rotate ~daily; re-export from the Mac when `relayd tokens` shows stale expiry.
 - Geolocation follows the token's issuing region + optional `--geohash` hint.
+- Exit-POP assignment: the egress POP does **not** follow the tunnel ingress or the
+  client geohash — it comes from the installed config's egress list (a US-PST config
+  yields US egress POPs; the CN-CST config carries no relay egress entries at all).
+  The **Cloudflare egress** additionally honors the client geohash as a
+  *geolocation label* on the assigned exit IP (verified: a Cairo-geolocated
+  `104.28.x` CF exit for an Egyptian user) — so the exit IP's *geolocation* can
+  match the user's region even though the POP is outside it.
+- `networkserviceproxy` resolves via mDNSResponder and ignores `/etc/hosts`;
+  DNS pinning must happen in the router's dnsmasq.
 - Not affiliated with Apple; requires an existing iCloud+ subscription (token issuance).
 - The system-side half (NSP payload, tier forcing, policy) only ever runs on the
   subscribed Mac; the SOCKS5 client itself is platform-independent.

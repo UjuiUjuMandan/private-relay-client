@@ -12,11 +12,41 @@ interval = 1800  # goodconfig install period, seconds
 refresh  = 21600  # token bundle refresh, seconds (0 = off)
 
 [policy]
-mode  = "pin"      # off | allow | pin
-dylib = "tools/policyblock/policyblock.dylib"
+mode  = "direct"   # off | direct | proxy | pin
+dylib = "tools/policy/policy.dylib"
 
 # Route for the goodconfig config download (optional).
 # Empty/absent = through relayd's own SOCKS listener (the relay itself).
 # Set a proxy for first-boot bootstrap when the relay isn't up yet:
 # [goodconfig]
 # proxy = "socks5h://127.0.0.1:1681"
+
+# ---------------------------------------------------------------------------
+# [policy].mode semantics (all verified live Dec 5 2026):
+#
+#   off     no config install; divert never (tier force 1);
+#           Settings toggle always OFF; NSP's own refetch fails
+#   direct  config fetched DIRECTLY (no proxy route) — the fetch source
+#           IP decides the region (CN source → CN-CST config, 0 tier-2
+#           policies → native "Not Supported"); toggle left as is;
+#           NSP's own refetch works (POLICY_FETCHFAIL unset)
+#   proxy   config fetched THROUGH A PROXY (external [goodconfig].proxy
+#           route or relayd's own SOCKS listener → supported-region
+#           source → e.g. US-PST config, 19 tier-2 policies → Active);
+#           toggle left as is; NSP's own refetch fails (POLICY_FETCHFAIL
+#           =1) so the installed config stays
+#   pin     same install as proxy; divert pinned (remove* paths stubbed);
+#           Settings toggle pinned ON (Disabled-report stubbed);
+#           NSP's own refetch fails (POLICY_FETCHFAIL =1)
+#
+# The direct → proxy pair is the region-lock bypass: flip direct → proxy
+# and NSP goes Active with the supported-region config. The daemon
+# handles the NSP restart ordering (job disabled → SIGTERM → import →
+# enable → fresh spawn); tools/goodconfig/force_nsp_refetch.sh does the
+# same by hand.
+#
+# geohash (top level) = the single source of truth for NSP's
+# sec-ch-geohash (pushed to NSP as POLICY_GEOHASH; empty = NSP follows
+# its own Core Location). It drives content localization on the
+# Cloudflare egress — the assigned exit IP geolocates near that cell.
+# ---------------------------------------------------------------------------
