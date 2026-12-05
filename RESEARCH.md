@@ -586,3 +586,41 @@ deferring. A no-payload off state leaves orphans in place.
     "Setting service status Active" → divert auto-engaged, curl relay
     IP — zero manual interaction, and the iPR toggle stayed ON
     (confirmed in Settings after a fresh pane open).
+
+## 17. Goal-1 verification: forcing and clipping "Not Supported" (Dec 5, 13:36→13:40)
+
+To reproduce the native "Not Supported" state on demand
+(`tools/goodconfig/install_cn_stub.py`):
+
+1. The region-locked stub never comes from the daemon's routes — BOTH
+   its fetch routes egress from supported regions (`[goodconfig]`
+   proxy = nexus:1681 → US, and the fallback = relayd's own SOCKS
+   listener → US). Only a DIRECT, no-proxy fetch (CN egress) returns
+   the 0-tier-2 stub. The script fetches direct, verifies the
+   signature, and installs it with the same `build_payload` as the
+   good flow.
+2. **The "Not Supported" display needs subscriber tier 2.** With
+   `POLICY` unset (off-branch tier force 1) NSP goes plain Disabled —
+   no Unsupported indicator. With `POLICY=allow` (tier pass-through,
+   nothing stubbed) the same stub yields
+   "Setting service status Subscriber Unsupported Region" — the
+   native state, toggle ON. So: kill the divert first (off reload —
+   account-safe), bootout relayd, install the stub, set POLICY=allow
+   (`sudo launchctl asuser 501 launchctl setenv POLICY allow` — a
+   shell's own `launchctl setenv` hits the wrong bootstrap domain),
+   restart NSP.
+3. **The clip (goodconfig.rs)**: allow-mode relayd detects
+   tier-2 == 0 within seconds ("payload unhealthy in allow mode —
+   ensure"), fetches via its proxy route (own SOCKS listener when
+   `[goodconfig] proxy` is commented — US egress, 19 tier-2
+   policies), installs, and NSP logs `SecKeyVerifySignature` +
+   **`Adding policies for proxied content`** — the actual kernel
+   divert-policy install. The enable-XPC (the Settings toggle) then
+   makes NSP re-read the fresh payload: "Setting service status
+   Active, previous service status Disabled", curl shows the relay
+   egress.
+4. **Spawn-refetch flap, self-healed**: right after an install the
+   spawned NSP can refetch DIRECT (CN) and briefly overwrite the
+   payload with the stub — unhealthy again ~6 s later. The daemon's
+   1 s self-heal loop re-installs; observed once, converged, same
+   guard model as PrivateRelayFix.
