@@ -27,11 +27,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <xpc/xpc.h>
 
 #define DYLD_INTERPOSE(_replacement, _replacee) \
     __attribute__((used)) static struct { const void* replacement; const void* replacee; } \
     _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = \
     { (const void*)(unsigned long)&_replacement, (const void*)(unsigned long)&_replacee };
+
+// ---- agent-error report suppression (pf / filtered-network survival) ----
+// NOTE: xpc_send interposes (plain + with-reply + sync) were tried and
+// REVERTED: NSP exited cleanly (no crash report) while armed, and not a
+// single reportErrorForAgent message passed the interposed senders —
+// the report travels over a different transport (XPC transactions).
+// The listener-side hunt continues: see RESEARCH.md §18.
+static void wline(const char *tag, const unsigned char *buf, int len);
 
 static pthread_mutex_t g_loglock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *g_log = NULL;
@@ -93,6 +102,11 @@ static void load_goodcfg(void) {
 
 // ---- policy block ----
 static void stub_imp(id self, SEL _cmd, id a, id b, id c) { }
+
+// pf detection off: swallow the System-Incompatible report, log it.
+static void our_reportSystemIncompatibility(id self, SEL _cmd) {
+    wline("NOINCOMPAT", (const unsigned char *)"reportSystemIncompatibility swallowed", 36);
+}
 
 // ---- tier force: rewrite any tier arg to 2 (SUBSCRIBER) ----
 static int g_takeover = 0;  // ENV2/ENV3: takeover allowed -> tier forcing on
@@ -567,6 +581,21 @@ static void policyblock_init(void) {
         Class SSM = objc_getClass("NSPServiceStatusManager");
         Method m = SSM ? class_getInstanceMethod(SSM, sel_registerName("reportServiceDisabledShouldReport:")) : NULL;
         if (m) { method_setImplementation(m, (IMP)stub_imp); blocked++; }
+    }
+    // pf detection OFF (all modes): -[NSPServiceStatusManager
+    // reportSystemIncompatibility] is the exact call that flips the
+    // service status to System Incompatible when the mask dial fails
+    // (verified live Dec 5: Interceptor.replace kept status Active
+    // through a full pf block/unblock cycle). Stubbing it keeps the
+    // service Active while pf kills the tunnel, so pf is freely usable
+    // as a capture-window tool.
+    {
+        Class SSM = objc_getClass("NSPServiceStatusManager");
+        Method m = SSM ? class_getInstanceMethod(SSM, sel_registerName("reportSystemIncompatibility")) : NULL;
+        if (m) {
+            method_setImplementation(m, (IMP)our_reportSystemIncompatibility);
+            blocked++;
+        }
     }
     NSLog(@"[policyblock] mode=%s takeover=%d pin=%d", mode ? mode : "(unset)", takeover, pin);
     g_slide = _dyld_get_image_vmaddr_slide(0);

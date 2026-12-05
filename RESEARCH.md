@@ -587,6 +587,40 @@ deferring. A no-payload off state leaves orphans in place.
     IP — zero manual interaction, and the iPR toggle stayed ON
     (confirmed in Settings after a fresh pane open).
 
+## 18. pf interaction model (Dec 5, 15:05 — verified)
+
+Enabling pf with rules that block the mask endpoints does NOT flip the
+iCloud Private Relay toggle. Verified semantics:
+
+1. **pf ON → NSP status `System Incompatible`** (the "Setting service
+   status …, previous service status …" transition) → the Settings
+   Private Relay sheet shows **"Unavailable — Your system has
+   extensions or settings installed that are incompatible"** and macOS
+   posts the "Private Relay Unavailable" notification.
+2. **The toggle itself stays ON (blue)** the entire time — the earlier
+   "iPR turns itself off with pf" observation was the STATUS display,
+   not the toggle.
+3. **pf OFF → NSP returns to Active on its own** ("Setting service
+   status Active, previous service status System Incompatible") — the
+   tunnel re-establishes without any manual interaction.
+4. **The Settings pane caches its state**: after a pf cycle it keeps
+   showing "Unavailable" until System Settings is quit (Cmd+Q) and
+   reopened. The live state is what `curl -4
+   cp.cloudflare.com/cdn-cgi/trace` reports, not the pane.
+5. The pf→incompatible DETECTION is **hooked off** (Dec 5, 15:16):
+   `-[NSPServiceStatusManager reportSystemIncompatibility]` is the
+   exact call that flips the status (found by enumerating NSP's own
+   classes for /error|fail|incompat|status|report/ methods, then
+   verified with a live Interceptor.replace during a pf cycle).
+   `policyblock.dylib` now stubs it in ALL modes (`our_reportSystem-
+   Incompatibility`): pf on → swallowed (NOINCOMPAT in the unified
+   log, 2 calls typical) → status stays Active → pf off → tunnel
+   auto-recovers. pf is freely usable as a capture-window tool.
+6. Practical capture recipe: pf on → mask QUIC dies (capture window,
+   NSP stays Active thanks to the stub) → pf off → NSP re-dials under
+   armed hooks. The Settings pane may need a restart afterwards; the
+   service does not.
+
 ## 17. Goal-1 verification: forcing and clipping "Not Supported" (Dec 5, 13:36→13:40)
 
 To reproduce the native "Not Supported" state on demand
