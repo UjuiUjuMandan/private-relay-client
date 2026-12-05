@@ -151,6 +151,31 @@ static void our_setTier(id self, SEL _cmd, id val) {
     else ((void(*)(id, SEL, id))objc_msgSend)(self, _cmd, v);
 }
 
+// ---- geohash override: NSP derives sec-ch-geohash from Core Location;
+// a CN geohash may gate the vendor/path selection (region-gated single-
+// hop paths). POLICYBLOCK_GEOHASH=<geohash> forces it everywhere.
+static NSString *g_geohash = nil;
+static IMP g_orig_geohashFromLocation = NULL;
+static IMP g_orig_setLastGeohash = NULL;
+static id our_geohashFromLocation(id self, SEL _cmd, id loc) {
+    if (g_geohash) return g_geohash;
+    return g_orig_geohashFromLocation
+        ? ((id(*)(id, SEL, id))g_orig_geohashFromLocation)(self, _cmd, loc)
+        : nil;
+}
+static void our_setLastGeohash(id self, SEL _cmd, id val) {
+    ((void(*)(id, SEL, id))g_orig_setLastGeohash)(self, _cmd,
+        g_geohash ? g_geohash : val);
+    static int logged = 0;
+    if (!logged) {
+        logged = 1;
+        char buf[64];
+        snprintf(buf, sizeof buf, "forced=%s",
+                 g_geohash.UTF8String ?: "(nil)");
+        wline("GEOHASH", (const unsigned char *)buf, (int)strlen(buf));
+    }
+}
+
 // ---- decoder-input capture: what does NSP feed NSKeyedUnarchiver? ----
 static IMP g_orig_decInit = NULL;
 static unsigned long g_slide = 0;
@@ -598,6 +623,23 @@ static void policyblock_init(void) {
         if (m) {
             method_setImplementation(m, (IMP)our_reportSystemIncompatibility);
             blocked++;
+        }
+    }
+    // geohash override (POLICYBLOCK_GEOHASH): force NSP's derived geohash
+    // (Core Location → CN here) to a chosen cell so region-gated vendor
+    // path selection can be tested.
+    {
+        const char *gh = getenv("POLICYBLOCK_GEOHASH");
+        if (gh && *gh) {
+            g_geohash = [NSString stringWithUTF8String:gh];
+            Class LM = objc_getClass("NSPPrivacyProxyLocationMonitor");
+            if (LM) {
+                hook_method(LM, "geohashFromLocation:",
+                            (IMP)our_geohashFromLocation, &g_orig_geohashFromLocation);
+                hook_method(LM, "setLastGeohash:",
+                            (IMP)our_setLastGeohash, &g_orig_setLastGeohash);
+                NSLog(@"[policyblock] geohash forced to %s", gh);
+            }
         }
     }
     NSLog(@"[policyblock] mode=%s takeover=%d pin=%d", mode ? mode : "(unset)", takeover, pin);

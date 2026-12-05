@@ -107,7 +107,7 @@ fn auto_exit(bun: &tokens::Bundle) -> String {
     let blobs = bun.all();
     let mut best = ("fastly".to_string(), 0usize);
     for v in ["fastly", "cloudflare", "akamai"] {
-        if let Ok(b) = tokens::best_for(&blobs, &title_vendor(v)) {
+        if let Ok(b) = tokens::best_for(&blobs, &store_for(&title_vendor(v))) {
             if b.b64.len() > best.1 {
                 best = (v.to_string(), b.b64.len());
             }
@@ -123,6 +123,18 @@ fn scheme_for(b: &tokens::Blob) -> &'static str {
         "PrivateToken"
     } else {
         "PrivacyToken"
+    }
+}
+
+/// Keychain store that holds the tokens a vendor role needs. The bundle has
+/// no plain "Fastly" store: the Fastly exit tokens are PAT blobs under
+/// `Fastly_OHTTP_Relay` (0x00-lead, PrivateToken) — using any other store
+/// yields 401/403 or a silent token-less fallback.
+fn store_for(vendor: &str) -> String {
+    if vendor.eq_ignore_ascii_case("fastly") {
+        "Fastly_OHTTP_Relay".to_string()
+    } else {
+        vendor.to_string()
     }
 }
 
@@ -143,7 +155,7 @@ fn build_pool(
         || entry.eq_ignore_ascii_case("cloudflare")
         || entry.eq_ignore_ascii_case("akamai")
     {
-        let want = title_vendor(&entry);
+        let want = store_for(&title_vendor(&entry));
         if tokens::best_for(&blobs, &want).is_err() {
             let mut counts: Vec<(String, usize)> = Vec::new();
             let mut seen = std::collections::BTreeMap::new();
@@ -186,7 +198,7 @@ fn build_pool_inner(
             bail!("--exit {exit:?} not one of fastly|cloudflare|akamai");
         }
         let apple = tokens::best_for(&blobs, "Apple")?;
-        let ex = tokens::best_for(&blobs, &title_vendor(&exit))?;
+        let ex = tokens::best_for(&blobs, &store_for(&title_vendor(&exit)))?;
         let edges = config::by_vendor(servers, "Apple");
         if edges.is_empty() {
             bail!("no Apple ingress entries in config");
@@ -238,7 +250,7 @@ fn build_pool_inner(
             v.join(", ")
         });
     }
-    let blob = tokens::best_for(&blobs, &vendor)?;
+    let blob = tokens::best_for(&blobs, &store_for(&vendor))?;
     for srv in edges {
         let host = config::host_port(srv)?;
         out.push(masque::Options {
@@ -276,6 +288,12 @@ fn load(bundle_path: &str) -> Result<tokens::Bundle> {
 
 async fn run_test(args: TestArgs) -> Result<()> {
     let mut servers = config::load(&args.config)?;
+    // geohash: --geohash flag wins; else the config.toml single source
+    let geohash = if args.geohash.is_empty() {
+        relayd::conf::Daemon::load("config.toml").map(|c| c.geohash).unwrap_or_default()
+    } else {
+        args.geohash.clone()
+    };
     let bun = load(&args.bundle)?;
     let entry = args
         .entry
@@ -286,7 +304,7 @@ async fn run_test(args: TestArgs) -> Result<()> {
         &bun,
         &entry,
         args.exit.clone(),
-        &args.geohash,
+        &geohash,
         args.h3,
     )?;
     let mut last = None;
@@ -431,6 +449,7 @@ async fn run_daemon(a: DaemonArgs) -> Result<()> {
         gc_proxy: c.goodconfig.proxy.clone(),
         interval: std::time::Duration::from_secs(c.interval),
         uid: c.uid,
+        geohash: c.geohash.clone(),
     };
     std::thread::spawn(move || {
         if let Err(e) = daemon::run(dargs) {

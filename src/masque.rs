@@ -1163,8 +1163,19 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
     use quinn::crypto::rustls::QuicClientConfig;
 
     let sni = o.sni();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = crate::tls::rpk_config(o.tls_pin.clone(), provider.clone())?;
+    // honour o.rpk: Apple ingress is RFC 7250 RPK; Fastly/other edges use
+    // normal CA certs (their edges abort QUIC handshakes carrying the RPK
+    // cert_type extension with alert 43/illegal_parameter).
+    let kx = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let provider = Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: kx,
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    });
+    let mut tls = if o.rpk {
+        crate::tls::rpk_config(o.tls_pin.clone(), provider.clone())?
+    } else {
+        crate::tls::relay_config(o.tls_pin.clone(), provider.clone())?
+    };
     tls.alpn_protocols = vec![b"h3".to_vec()];
     use quinn_proto::ConnectionIdGenerator as _;
     let mut qcfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));

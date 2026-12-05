@@ -28,6 +28,9 @@ pub struct Args {
     pub interval: Duration,
     /// uid of the GUI session that owns NSP (501)
     pub uid: u32,
+    /// sec-ch-geohash cell — the single source of truth (config.toml);
+    /// also pushed to NSP via POLICYBLOCK_GEOHASH
+    pub geohash: String,
 }
 
 fn pkill_nsp() {
@@ -54,7 +57,7 @@ fn start_nsp() {
 /// same domain that owns NSP. (The SSH "wrong domain" trap only ever
 /// applied to SSH-spawned processes.) This replaces the
 /// local.pb.envset LaunchAgent, which is deleted.
-fn apply_mode(mode: &str, uid: u32) {
+fn apply_mode(mode: &str, uid: u32, geohash: &str) {
     let dyld = "/Users/v/git/private-relay-client/tools/policyblock/policyblock.dylib";
     let lc = |args: &[&str]| {
         let _ = std::process::Command::new("launchctl").args(args).status();
@@ -63,6 +66,14 @@ fn apply_mode(mode: &str, uid: u32) {
     match mode {
         "allow" | "pin" => lc(&["setenv", "POLICY", mode]),
         _ => lc(&["unsetenv", "POLICY"]),
+    }
+    // geohash override for NSP (Core Location yields the CN cell; the
+    // edge-side vendor/path selection may be region-gated). Single
+    // source of truth = config.toml `geohash`; empty = follow location.
+    if geohash.is_empty() {
+        lc(&["unsetenv", "POLICYBLOCK_GEOHASH"]);
+    } else {
+        lc(&["setenv", "POLICYBLOCK_GEOHASH", geohash]);
     }
     let _ = uid; // kept for symmetry with the old agent call
 }
@@ -111,7 +122,7 @@ pub fn run(args: Args) -> Result<()> {
     // and it may be running under a STALE env from before this
     // daemon started (or from a manual env.sh run) — always restart
     // it once at startup so the config takes effect.
-    apply_mode(&last, args.uid);
+    apply_mode(&last, args.uid, &args.geohash);
     // NSP flushes its in-memory prefs on exit; a dying process can
     // clobber a fresh import. Flush first (NSP stays down — the
     // ensure_payload install starts it again after landing the
@@ -126,7 +137,7 @@ pub fn run(args: Args) -> Result<()> {
         if m != last {
             log::info!("daemon: policy mode {last:?} → {m:?}: restart NSP");
             last = m.clone();
-            apply_mode(&last, args.uid);
+            apply_mode(&last, args.uid, &args.geohash);
             ensure_payload(&args, &m);
         }
 
