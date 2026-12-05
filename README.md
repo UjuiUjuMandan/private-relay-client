@@ -194,6 +194,34 @@ launchd plist (KeepAlive, runs at load):
 </array>
 ```
 
+## Supported relay routes
+
+Verified live (end-to-end CONNECT with real tokens → real origin
+flight). The route = ingress edge → egress edge, per the vendored
+tokens in `tokens/bundle.json`:
+
+| route | status | notes |
+| --- | --- | --- |
+| **Cloudflare → Cloudflare, h3** (UDP 443) | ✅✅ best | 200 + `proxy-status` + real origin flight; repeatable |
+| **Cloudflare → Cloudflare, h2** (TCP 443) | ✅ | repeatable |
+| **Fastly → Fastly, h2** (TCP 2495) | ✅ | 200 + real origin flight |
+| **Apple ingress → Fastly, h3** (chained two-hop) | ✅ | 200 + `next-hop fastly:2495` |
+| **Apple ingress → egress, h2** (chained two-hop, TCP) | ✅ | the UDP-block fallback NSP itself uses (Apple PAT on hop-1) |
+| Fastly → Fastly, h3 (UDP 2495) | ❌ | edge closes any CONNECT (`H3_GENERAL_PROTOCOL_ERROR`) — no h3 CONNECT service |
+| Akamai → Akamai, h2 / h3 | ❌ | edge accepts the session but refuses CONNECT (token-gated edge state) |
+| Apple ingress → Akamai, h3 | ❌ | same refusing Akamai edge state |
+
+Practical picks (`--vendor` / `--exit`):
+- `--vendor CloudFlare` — the default; h3 single-hop, most reliable
+- `--vendor Fastly` — h2 over TCP 2495 (`Fastly_OHTTP_Relay` PAT store)
+- `--entry apple --exit fastly` — the chained two-hop with Apple PAT ingress
+- Apple-native egress (`apple-relay.apple.com`, seen in NSP as `2a09:bac`)
+  rides the Apple ingress PAT — used by NSP natively; relayd prefers the
+  CDN edges for single-hop simplicity.
+
+Full protocol-level detail (including the edge-side failure signatures)
+in RESEARCH.md §11.
+
 ## Wire format (summary; full detail in RESEARCH.md)
 
 - TCP → TLS 1.3 (RPK; pin or TOFU) → ALPN `h2` → client preface + SETTINGS

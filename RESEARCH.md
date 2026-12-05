@@ -374,6 +374,9 @@ showed identical behavior, ruling out our stack). Edge QUIC listeners
 verified with 8-B DCID: Fastly :2495 + :443, CF cp4 :443, Akamai q1 :443
 (multi-IP; staging IPs give wrong-SNI handshake failure 112), Apple mask :443.
 
+> The operator-facing version of this matrix (what works out of the box,
+> which route to pick) lives in README.md → *Supported relay routes*.
+
 ## 12. The native edge ladder
 
 Router nft isolation (drop counters on the forward chain, NSP watched with
