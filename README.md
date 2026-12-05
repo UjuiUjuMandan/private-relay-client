@@ -180,18 +180,31 @@ src/main.rs             CLI: socks / daemon / tokens / test
 src/masque.rs           h2/h3 MASQUE dialer (single-hop + chained two-hop)
 src/socks.rs            SOCKS5 front-end (CONNECT + UDP ASSOCIATE)
 src/config.rs           servers.json (vendor edges + RPK pins)
-src/tokens.rs           token bundle format + vendor fallback
-src/daemon.rs           daemon loops: policy watcher + goodconfig schedule
+src/tokens.rs           token bundle format + vendor/store-role mapping
+src/daemon.rs           daemon loops: mode watcher (ensure per mode),
+                        goodconfig schedule, NSP job lifecycle + liveness
 src/goodconfig.rs       config fetch → verify → healthy-check → install
+                        (+ direct-mode region-native fetch)
 src/payload.rs          NSPConfiguration/NSPSignatureInfo archive builder
 src/bplist.rs           binary-plist reader/writer (roundtrip-verified)
+src/tls.rs              RPK / CA-pinned TLS configs (shared by dialers)
 src/conf.rs             config.toml (serde)
+tools/policy/           policy.m → policy.dylib: the DYLD_INSERT dylib
+                        (mode takeover, tier force, pf-detection stub,
+                        token capture, geohash override, FETCHFAIL)
+tools/goodconfig/       config tooling:
+  goodconfig.py           reference payload builder (python)
+  install_cn_stub.py      native "Not Supported" reproducer
+  force_nsp_refetch.sh    force NSP to re-fetch its config on demand
+tools/hooks/            frida capture scripts (nspcap, h2cap, h2tls,
+                        h3cap5, token_xpc, …) + h3cap.py runner
 tools/fetch_config.py   standalone config fetch + verify + parse
-tools/hooks/token_xpc.py Mac in-memory token capture (xpc_data_create hook)
 tools/build_bundle.py   hook log → vendor-attributed bundle.json
 tools/mint_tokens.py    RSABSSA blind + fetchAuthTokens client (works up to the SE wall)
-tools/policy/      DYLD_INSERT dylib: env1/2/3 takeover control for NSP
+tools/refresh_bundle.py token bundle refresh
+tools/csfgeo/           CloudSubscriptionFeatures inspection
 tools/probes/           wire PoCs (historic)
+tools/probe_fastly_h3.py aioquic CONNECT-variant probe (Fastly h3)
 research/               captures, papers (mobihoc25_privacy_promises_unmasked.pdf)
 RESEARCH.md             full protocol notes
 internal/login/         Go RSABSSA core (RFC 9474) — still used by mint tooling
