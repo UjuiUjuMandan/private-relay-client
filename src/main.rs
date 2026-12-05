@@ -474,7 +474,7 @@ async fn run_daemon(a: DaemonArgs) -> Result<()> {
         entry: None,
         exit: None,
         geohash: c.geohash,
-        h3: false,
+        h3: c.h3,
         verbose: a.verbose,
         refresh: c.refresh,
     })

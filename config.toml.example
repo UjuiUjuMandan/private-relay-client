@@ -11,6 +11,11 @@ geohash = "wx4f"
 interval = 1800  # goodconfig install period, seconds
 refresh  = 21600  # token bundle refresh, seconds (0 = off)
 
+# transport for the SOCKS relay dials:
+#   false = h2/TCP  — works on every verified route (default)
+#   true  = h3/QUIC — Cloudflare single-hop + Apple→Fastly/CF chains
+h3 = false
+
 [policy]
 mode  = "direct"   # off | direct | proxy | pin
 dylib = "tools/policy/policy.dylib"

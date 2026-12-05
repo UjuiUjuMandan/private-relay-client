@@ -35,6 +35,11 @@ pub struct Daemon {
     /// GUI session uid that owns NSP
     #[serde(default = "default_uid")]
     pub uid: u32,
+    /// transport for the SOCKS relay dials: false = h2/TCP (default),
+    /// true = h3/QUIC (see the README route matrix — h3 works for the
+    /// Cloudflare single-hop and the Apple→Fastly/CF chains)
+    #[serde(default)]
+    pub h3: bool,
     #[serde(default)]
     pub policy: Policy,
     /// fetch route for the goodconfig config download. Empty/absent =
