@@ -510,4 +510,5 @@ Verified after fix:
   policies. OPEN: curl direct still shows a relay egress (2a09:bac5) — the
   stale kernel policies from the pre-policyblock era were never removed
   (pin stubs the remove* paths too) — one-time cleanup: mode=off cycle, or
-  investigate whether the observed egress is phantomsocks routing instead.
+  trace which layer intercepts the direct curl (system egress is proxied
+  through the user's own stack, so attribute carefully).

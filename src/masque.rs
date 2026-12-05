@@ -1175,7 +1175,7 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
             _ => false,
         };
         if fake {
-            continue; // fake-IP ranges (phantomsocks tproxy)
+            continue; // fake-IP ranges from the local DNS interceptor
         }
         // bind a socket matching the remote family (mask edges resolve v6
         // first; a v4-only socket rejects v6 remotes with "invalid remote
