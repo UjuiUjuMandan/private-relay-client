@@ -146,6 +146,38 @@ mDNSResponder (dnssd) and **ignores `/etc/hosts`** — pinning must happen
 in the DNS the router serves (dnsmasq), e.g.
 `address=/mask-api.icloud.com/<sni-proxy-ip>` on the router.
 
+## Requirements: SIP + AMFI must be disabled
+
+The system-side half of this project (everything that touches
+`networkserviceproxy`) requires **SIP disabled and AMFI boot-arg
+disabled** (`csrutil disable` + `sudo nvram boot-args="amfi_get_out_of_my_way=0x1"`
+in recoveryOS):
+
+1. **DYLD_INSERT_LIBRARIES into a platform binary.** `policy.dylib` is
+   injected into `networkserviceproxy` — a SIP-protected Apple platform
+   binary. With SIP/AMFI on, dyld refuses the insert (restricted
+   entitlements + library validation), silently or with an abort. The
+   whole system-side feature set — tier forcing, the pf-detection
+   stub, token-store capture, FETCHFAIL, geohash override — rides this
+   injection.
+2. **Invalid (unsigned/ad-hoc) code injection.** The dylib is ad-hoc
+   signed; AMFI's library validation rejects ad-hoc code in
+   Apple-signed processes. `codesign --force --sign -` is not enough
+   with AMFI on.
+3. **`defaults import` into NSP's domain.** The goodconfig install
+   writes NSP's prefs domain from an unprivileged helper while NSP is
+   dead. With the stock sandbox/reference-validation posture the write
+   path is denied (the observed EPERM class), and NSP's own
+   sandbox denies file writes outright — the whole install flow
+   (our payload instead of Apple's) depends on the relaxed checks.
+
+The **client half** (relayd's SOCKS5/MASQUE tunnel, token spending) has
+no such requirement and runs on any machine — only the Mac-side system
+takeover needs the disabled SIP/AMFI. Consequence: with SIP enabled,
+NSP runs unmodified and the relay **divert** cannot be redirected,
+pinned, or kept alive; the daemon's system-side modes degrade to
+no-ops while the client keeps working.
+
 The goodconfig loop (default every 30 min, only in `proxy`/`pin`) fetches Apple's
 signed config **through the tunnel itself**, verifies the ECDSA P-256 signature,
 counts tier-2 policies, builds the `NSPConfiguration`/`NSPSignatureInfo` archives
@@ -211,6 +243,12 @@ RESEARCH.md             full protocol notes
 
 ## Notes & limits
 
+- **SIP + AMFI must be disabled on the Mac** for the system-side half
+  (dylib injection into the platform-binary `networkserviceproxy`,
+  ad-hoc-signed code in an Apple-signed process, unprivileged
+  `defaults` writes into NSP's prefs domain). See
+  [Requirements](#requirements-sip--amfi-must-be-disabled). The SOCKS5
+  client itself runs anywhere.
 - Tokens rotate ~daily; re-export from the Mac when `relayd tokens` shows stale expiry.
 - Geolocation follows the token's issuing region + optional `--geohash` hint.
 - Exit-POP assignment: the egress POP does **not** follow the tunnel ingress or the
