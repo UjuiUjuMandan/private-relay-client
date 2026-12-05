@@ -653,9 +653,9 @@ miss one and NSP re-supports itself within seconds:**
    - `pkill -x networkserviceproxy` (SIGTERM → exit-flush lands)
    - sleep 3
    - `defaults import com.apple.networkserviceproxy /tmp/cn_stub.plist`
-     **as user v**
+     **as the console user (no sudo)**
    - `launchctl kickstart gui/501/com.apple.networkserviceproxy`
-5. **POLICY=allow, toggle ON** — the dylib must be passive. With
+ 5. **POLICY=allow, toggle ON** — the dylib must be passive. With
    `POLICY` unset/off the tier force drives plain *Disabled* — no
    Unsupported indicator. With `POLICY=allow` (pass-through, nothing
    stubbed) the stub yields "Setting service status Subscriber
@@ -668,7 +668,7 @@ Verify:
 - NSP log: Subscriber Unsupported Region; NO divert
 - `curl trace` = home CN IP
 - `NSPLastGeohash` in the domain = NSP's real Core Location cell
-  (`wmzk` = 33.1N/111.6E currently)
+  (a 4-char CN cell; decode withheld — identifies the home region)
 
 Restore normal operation: `launchctl bootstrap gui/501
 ~/Library/LaunchAgents/relayd.plist` (daemon back, mode=allow
@@ -677,17 +677,56 @@ fetch via proxy route → US config, 19 tier-2 policies →
 `SecKeyVerifySignature` + `Adding policies for proxied content` →
 toggle XPC re-read → Active, curl shows the relay egress).
 
-## 20. CN-exit observation (user report, under investigation)
+## 20. CN-exit investigation (Dec 5–6, ongoing — observations only)
 
-Exit has been CN, but ONLY when: mask(-api).icloud.com manually
-pointed at `192.168.1.1` (router SNI proxy — passwall upstream, its
-own egress is US) and NSP self-transitions Not Supported → Supported
-under that path. Regionguard never reproduced it; a Supported state
-persisting across reboot exits US. Working hypothesis set:
-- NSP's own config fetch egress determines the returned region
-  (source-IP geolocation) → the flip-through-SNI-proxy returns a
-  CN-region config whose egress topology = CN POPs
-- Or hop-2 egress POP selection uses the client's `sec-ch-geohash`
-  (NSPLastGeohash = CN cell at flip time; different cell after
-  reboot → US POPs)
-Reproduction in progress using the §19 recipe.
+Raw observation log. No conclusions; sensitive identifiers sanitized.
+
+**Mechanisms established:**
+- Region-lock bypass: pinning `mask-api.icloud.com` in the router's
+  dnsmasq to the SNI-proxy path (a supported-region fetch egress)
+  makes NSP fetch the supported-region config → Active. Only
+  mask-api needs pinning; `gateway.icloud.com` is the fresh-spawn
+  fetch host, `mask.icloud.com`/`mask-h2` are ingress only.
+- NSP resolves via mDNSResponder (dnssd) and **ignores `/etc/hosts`**
+  (wire-proven: with hosts pins set, NSP dialed the real
+  mask-api/mask ingress addresses).
+- The dylib's legacy CFGFAIL interception (synthetic -1001 on
+  fetchConfigFile) caused the earlier fetch failures; now mode-gated
+  (POLICY_FETCHFAIL).
+- A system HTTP proxy present on the Mac silently kills the divert.
+- Token re-mint: `POLICY_TOKENPURGE=1` deletes the ProxyToken
+  keychain stores at NSP spawn (SecItemDelete inside NSP); the
+  fetch-token flow re-mints everything (~1 min).
+
+**Geohash provenance (lldb capture, artifacts in research/):**
+- NSP sends `sec-ch-geohash: "<4-char cell>"` — quoted, per-flow,
+  on every CONNECT (via `nw_http2_submit_message` /
+  `lsqpack_enc_enc_str` hooks).
+- Value source: `NSPPrivacyProxyLocationMonitor.geohashFromLocation`
+  (Core Location → standard geohash), cached via
+  `nw_masque_get_cached_geohash_value`, stored as `NSPLastGeohash`.
+- The observed value varies across sessions (`<home-cell-A>`,
+  `<home-cell-B>` — both decode to the home region) and matches the
+  value relayd injects via POLICY_GEOHASH byte-for-byte.
+
+**Exit observations (route sweep, home-cell geohash):** every working
+route exits US-geolocated IPs (Akamai `2a02:26f7`, Fastly
+`2a04:4e41`, Cloudflare `2a09:bac` / `104.28.x`). One controlled
+cell (`9q8`, a covered metro) matched twice: exit geolocated to that
+metro.
+
+**External datapoints (not yet reproduced here):**
+- A third-party user's relay exit = a Cloudflare IP geolocated to
+  **their own (unsupported) region** — the geolocalization mechanism
+  working for a covered-but-unsupported geo.
+- A community report (Oct 2024): after the first
+  unsupported→supported flip the assigned exit still reflects the
+  unsupported region; a manual toggle re-assigns.
+- One historical local "CN exit" observation decodes to the home
+  ISP's address — direct-traffic artifact candidate (divert gap).
+- `2a09:bac` = Cloudflare range (corrected attribution).
+
+Open questions: the exact trigger for a per-user-localized exit
+assignment; whether the local-region exit requires a state reset
+(token re-mint timing, dwell) or a specific fetch path; pool
+coverage for CN cells.
