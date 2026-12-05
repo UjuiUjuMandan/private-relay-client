@@ -1,5 +1,5 @@
 //! config.toml — the daemon's single config file. Replaces CLI-flag
-//! piles and the tools/policyblock/mode file (which stays as a
+//! piles and the tools/policy/mode file (which stays as a
 //! written mirror for `cat` introspection and the manual env.sh).
 
 use anyhow::{Context, Result};
@@ -7,10 +7,10 @@ use serde::Deserialize;
 
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct Policy {
-    /// off | allow | pin — see tools/policyblock/block.m
+    /// off | allow | pin — see tools/policy/block.m
     #[serde(default = "default_mode")]
     pub mode: String,
-    /// policyblock dylib path (DYLD_INSERT_LIBRARIES value)
+    /// policy dylib path (DYLD_INSERT_LIBRARIES value)
     #[serde(default = "default_dylib")]
     pub dylib: String,
 }
@@ -55,7 +55,7 @@ pub struct Goodconfig {
 }
 
 fn default_mode() -> String { "off".into() }
-fn default_dylib() -> String { "tools/policyblock/policyblock.dylib".into() }
+fn default_dylib() -> String { "tools/policy/policy.dylib".into() }
 fn default_listen() -> String { "127.0.0.1:18083".into() }
 fn default_config() -> String { "servers.json".into() }
 fn default_bundle() -> String { "tokens/bundle.json".into() }

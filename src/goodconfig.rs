@@ -16,7 +16,7 @@ const TIERS_HELPER: &str = "/Users/v/git/PrivateRelayFix/bin/nsp-tiers-prebuilt"
 /// installs even in off mode (an installed, decodable payload keeps
 /// NSP's spawn loop stable while disabled). Returns a log line.
 pub fn run_once(socks_listen: &str, proxy: &str, mode: &str, force: bool) -> Result<String> {
-    if mode != "allow" && mode != "pin" && !force {
+    if mode != "proxy" && mode != "pin" && !force {
         return Ok(format!("mode={mode}: payload not needed (off mode)"));
     }
     if installed_healthy() {
@@ -44,6 +44,118 @@ pub fn run_once(socks_listen: &str, proxy: &str, mode: &str, force: bool) -> Res
     }
     log::info!("goodconfig: {n} tier-2 policies");
     crate::payload::build_and_install(&ok.cfg, &ok.sig, &ok.certs)
+}
+
+/// `direct` mode: fetch DIRECT (no socks route — the CN source decides the
+/// region) and install whatever comes back, even a 0-tier-2 stub. This
+/// holds the native region state; nothing pins the toggle either way.
+pub fn run_once_direct() -> Result<String> {
+    if installed_healthy() {
+        // a supported payload is installed — overwrite with the direct
+        // config to restore the region-native state
+        log::info!("goodconfig: supported payload present; replacing with direct config");
+    }
+    let model = Command::new("sysctl").arg("-n").arg("hw.model").output()?;
+    let ver = Command::new("sw_vers").arg("-productVersion").output()?;
+    let build = Command::new("sw_vers").arg("-buildVersion").output()?;
+    let client_info = format!(
+        "{} macOS;{};{}",
+        String::from_utf8_lossy(&model.stdout).trim(),
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        String::from_utf8_lossy(&build.stdout).trim(),
+    );
+    let out = Command::new("curl")
+        .args([
+            "-sS", "-f", "-m", "40", "-o", "/tmp/gc_body.bin", URL,
+            "-H", &format!("X-Mask-Client-Info: {client_info}"),
+            "-H", "X-Mask-User-Tier: SUBSCRIBER_UNLIMITED",
+        ])
+        .output()
+        .context("direct fetch")?;
+    if !out.status.success() {
+        bail!("direct fetch failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let body = std::fs::read("/tmp/gc_body.bin")?;
+    let ok = split(&body)?;
+    let n = tier_count(&ok.cfg)?;
+    log::info!("goodconfig: direct config has {n} tier-2 policies");
+    crate::payload::build_and_install(&ok.cfg, &ok.sig, &ok.certs)?;
+    Ok(crate::payload::etag_b64(&ok.cfg))
+}
+
+/// The etag currently in NSP's domain (nested NSPConfiguration archive).
+pub fn installed_etag() -> Option<String> {
+    let out = Command::new("defaults")
+        .args(["export", DOMAIN, "-"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        log::info!("goodconfig: domain export failed (status {})", out.status);
+        return None;
+    }
+    // the export is XML — convert to binary like build_and_install does
+    if std::fs::write("/tmp/gc_dom.plist", &out.stdout).is_err() {
+        return None;
+    }
+    let _ = Command::new("plutil")
+        .args(["-convert", "binary1", "/tmp/gc_dom.plist"])
+        .status();
+    let bin = match std::fs::read("/tmp/gc_dom.plist") {
+        Ok(b) => b,
+        Err(e) => {
+            log::info!("goodconfig: domain plist read failed: {e}");
+            return None;
+        }
+    };
+    let v = match crate::bplist::parse(&bin) {
+        Ok(v) => v,
+        Err(e) => {
+            log::info!("goodconfig: domain parse failed: {e}");
+            return None;
+        }
+    };
+    let d = match v.as_dict() {
+        Some(d) => d,
+        None => {
+            log::info!("goodconfig: domain root not a dict");
+            return None;
+        }
+    };
+    let cfg = match d.get("NSPConfiguration").and_then(|v| v.as_data()) {
+        Some(c) => c,
+        None => {
+            log::info!("goodconfig: domain NSPConfiguration missing/not data");
+            return None;
+        }
+    };
+    let inner = match crate::bplist::parse(cfg) {
+        Ok(v) => v,
+        Err(e) => {
+            log::info!("goodconfig: inner parse failed: {e}");
+            return None;
+        }
+    };
+    let (_, objs) = match crate::bplist::archive(&inner) {
+        Ok(x) => x,
+        Err(e) => {
+            log::info!("goodconfig: inner archive failed: {e}");
+            return None;
+        }
+    };
+    for o in objs {
+        if let Some(s) = o.as_str() {
+            if s.len() == 44 && !s.contains(' ') {
+                return Some(s.to_string());
+            }
+        }
+    }
+    log::info!("goodconfig: no 44-char etag string in {} objects", objs.len());
+    None
+}
+
+/// True when NSP's domain currently holds the config with this etag.
+pub fn installed_etag_matches(expect: &str) -> bool {
+    installed_etag().as_deref() == Some(expect)
 }
 
 /// GET the signed config wrapper through our own SOCKS5 listener.

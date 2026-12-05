@@ -11,6 +11,7 @@
 //!      config through relayd's own SOCKS listener (only in
 //!      allow|pin mode).
 
+use std::process::Command;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -29,7 +30,7 @@ pub struct Args {
     /// uid of the GUI session that owns NSP (501)
     pub uid: u32,
     /// sec-ch-geohash cell — the single source of truth (config.toml);
-    /// also pushed to NSP via POLICYBLOCK_GEOHASH
+    /// also pushed to NSP via POLICY_GEOHASH
     pub geohash: String,
 }
 
@@ -43,12 +44,17 @@ fn pkill_nsp() {
     std::thread::sleep(Duration::from_secs(3));
 }
 
+const NSP_JOB: &str = "gui/501/com.apple.networkserviceproxy";
+
 fn start_nsp() {
+    // the CANONICAL system job — the account stack (Settings toggle)
+    // drives iPR through this label; any other job label leaves the
+    // toggle untoggable. Injection rides the GUI-domain
+    // DYLD_INSERT_LIBRARIES (apply_mode); tools/policyblock/
+    // policyblock.dylib is a symlink to the live dylib so stale cached
+    // env values can never abort unrelated apps at dyld.
     let _ = std::process::Command::new("launchctl")
-        .args([
-            "kickstart",
-            &format!("gui/{}/com.apple.networkserviceproxy", 501),
-        ])
+        .args(["kickstart", NSP_JOB])
         .status();
 }
 
@@ -58,34 +64,131 @@ fn start_nsp() {
 /// applied to SSH-spawned processes.) This replaces the
 /// local.pb.envset LaunchAgent, which is deleted.
 fn apply_mode(mode: &str, uid: u32, geohash: &str) {
-    let dyld = "/Users/v/git/private-relay-client/tools/policyblock/policyblock.dylib";
+    // global GUI-domain injection: the canonical system NSP job spawns
+    // from this env. tools/policyblock/policyblock.dylib is a SYMLINK to
+    // the live dylib — stale cached values (login-session env) always
+    // resolve, so a rename can never abort unrelated apps at dyld.
     let lc = |args: &[&str]| {
         let _ = std::process::Command::new("launchctl").args(args).status();
     };
-    lc(&["setenv", "DYLD_INSERT_LIBRARIES", dyld]);
+    lc(&[
+        "setenv",
+        "DYLD_INSERT_LIBRARIES",
+        "/Users/v/git/private-relay-client/tools/policy/policy.dylib",
+    ]);
     match mode {
-        "allow" | "pin" => lc(&["setenv", "POLICY", mode]),
+        // allow: passive dylib (no tier force, no stubs). pin: divert
+        // immortalization. none: also passive — the region-native state
+        // must be visible with the toggle ON, so the dylib must NOT
+        // force the tier (unset POLICY = off-branch tier→FREE force =
+        // Disabled, which hides Not Supported and locks the toggle).
+        "proxy" | "pin" | "direct" => lc(&["setenv", "POLICY", mode]),
         _ => lc(&["unsetenv", "POLICY"]),
     }
     // geohash override for NSP (Core Location yields the CN cell; the
     // edge-side vendor/path selection may be region-gated). Single
     // source of truth = config.toml `geohash`; empty = follow location.
     if geohash.is_empty() {
-        lc(&["unsetenv", "POLICYBLOCK_GEOHASH"]);
+        lc(&["unsetenv", "POLICY_GEOHASH"]);
     } else {
-        lc(&["setenv", "POLICYBLOCK_GEOHASH", geohash]);
+        lc(&["setenv", "POLICY_GEOHASH", geohash]);
     }
     let _ = uid; // kept for symmetry with the old agent call
 }
 
 
-/// Make the domain hold a healthy payload for allow|pin mode.
+/// `none` mode: the region-native state. Fetch the config DIRECT (no
+/// proxy — the CN source decides the region), install whatever comes
+/// back (even a 0-tier-2 stub), and never force the toggle either way
+/// (POLICY unset — the dylib stays passive). installed_healthy() is
+/// false for a stub by design, so the allow/pin self-heal is skipped.
+/// Route the mode to its ensure step.
+fn ensure_for(args: &Args, mode: &str) {
+    match mode {
+        "proxy" | "pin" => ensure_payload(args, mode),
+        "direct" => ensure_direct(args),
+        "off" => ensure_off(),
+        _ => {
+            // off-like: just cycle NSP so the env applies
+            ensure_off();
+        }
+    }
+}
+
+fn nsp_disable() {
+    // park the system job so nothing respawns while the daemon is
+    // mid-install; re-enabled right before the fresh spawn.
+    let _ = std::process::Command::new("launchctl")
+        .args(["disable", NSP_JOB])
+        .status();
+}
+
+fn nsp_enable() {
+    let _ = std::process::Command::new("launchctl")
+        .args(["enable", NSP_JOB])
+        .status();
+}
+
+
+/// `off` mode: divert must never happen (tier force 1 at spawn) and
+/// the toggle must flip off (Disabled report unstubbed). NO install —
+/// whatever payload sits in the domain stays inert while NSP is
+/// Disabled. Just cycle NSP so it picks up the env.
+fn ensure_off() {
+    nsp_disable();
+    pkill_nsp();
+    std::thread::sleep(Duration::from_secs(5));
+    nsp_enable();
+    start_nsp();
+    std::thread::sleep(Duration::from_secs(5));
+}
+
+fn ensure_direct(args: &Args) {
+    // Hold NSP down for the WHOLE fetch+install. It must not stay
+    // alive (no self-correction) and must not respawn (the respawn
+    // reads the old payload). Disable the job → kill → install →
+    // verify the domain → enable → start fresh: the spawn reads the
+    // direct config.
+    nsp_disable();
+    pkill_nsp();
+    std::thread::sleep(Duration::from_secs(5));
+    let mut installed = None;
+    for round in 1..=3 {
+        match goodconfig::run_once_direct() {
+            Ok(t) => {
+                let dom = goodconfig::installed_etag();
+                if dom.as_deref() == Some(t.as_str()) {
+                    log::info!("goodconfig (direct round {round}): domain holds {t}…");
+                    installed = Some(t);
+                    break;
+                }
+                log::warn!(
+                    "goodconfig (direct round {round}): etag mismatch: fetched {t}… domain {:?}",
+                    dom.as_deref().map(|d| &d[..12.min(d.len())])
+                );
+            }
+            Err(e) => {
+                log::warn!("goodconfig (direct round {round}) failed: {e:?}");
+            }
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    nsp_enable();
+    start_nsp(); // the fresh spawn reads the direct config
+    std::thread::sleep(Duration::from_secs(5));
+    let _ = installed;
+}
+
+/// Make the domain hold a healthy payload for proxy|pin mode.
 /// NSP flushes its in-memory prefs on exit — anything written before
 /// a dying NSP's flush gets clobbered. Order matters:
+///   0. disable the launchd job — a respawn between the env change
+///      (apply_mode) and the kill would grab the STALE env and linger
 ///   1. SIGTERM NSP  → its exit-flush lands (whatever it held)
 ///   2. install      → LAST write to the domain; nothing dies after
-///   3. start NSP    → spawn reads the fresh import
+///   3. enable + start NSP → spawn reads the fresh import + new env
 fn ensure_payload(args: &Args, mode: &str) {
+    nsp_disable();
     for round in 1..=3 {
         // SIGTERM the running NSP FIRST: its exit-flush (whatever it
         // held) lands now. Keep NSP DOWN while fetching+installing —
@@ -97,13 +200,14 @@ fn ensure_payload(args: &Args, mode: &str) {
         std::thread::sleep(Duration::from_secs(8));
         match goodconfig::run_once(&args.socks_listen, &args.gc_proxy, mode, true) {
             Ok(s) => log::info!("goodconfig (round {round}): {s}"),
-            Err(e) => log::warn!("goodconfig (round {round}) failed: {e}"),
+            Err(e) => log::warn!("goodconfig (round {round}) failed: {e:?}"),
         }
         if goodconfig::installed_healthy() {
             log::info!("goodconfig: payload healthy (round {round})");
             // the ONLY spawn of the round happens AFTER the install:
             // NSP reads the healthy domain, and nothing dies after
             // the install to flush over it.
+            nsp_enable();
             start_nsp();
             std::thread::sleep(Duration::from_secs(5));
             return;
@@ -111,12 +215,14 @@ fn ensure_payload(args: &Args, mode: &str) {
         std::thread::sleep(Duration::from_secs(10));
     }
     log::warn!("goodconfig: payload still unhealthy after 3 rounds");
+    nsp_enable();
     start_nsp(); // never leave NSP down
 }
 
 pub fn run(args: Args) -> Result<()> {
     let mut last = read_mode(&args.conf_file);
     let mut next = Some(std::time::Instant::now() + args.interval);
+    let mut nsp_check = Some(std::time::Instant::now());
     log::info!("daemon: policy mode = {last:?}; goodconfig every {:?}", args.interval);
     // apply the mode we started with. NSP reads env only at spawn,
     // and it may be running under a STALE env from before this
@@ -129,7 +235,7 @@ pub fn run(args: Args) -> Result<()> {
     // payload, so the spawn also picks up the env change).
     pkill_nsp();
     std::thread::sleep(Duration::from_secs(5));
-    ensure_payload(&args, &last);
+    ensure_for(&args, &last);
 
     loop {
         // 1. policy mode watcher (1 s poll — the file is tiny)
@@ -138,13 +244,18 @@ pub fn run(args: Args) -> Result<()> {
             log::info!("daemon: policy mode {last:?} → {m:?}: restart NSP");
             last = m.clone();
             apply_mode(&last, args.uid, &args.geohash);
-            ensure_payload(&args, &m);
+            ensure_for(&args, &m);
+            if last == "direct" {
+                next = Some(std::time::Instant::now() + args.interval);
+            }
         }
 
-        // 2. self-healing: in allow|pin the payload must stay healthy
+        // 2. self-healing: in proxy|pin the payload must stay healthy
         // (NSP overwrites it with the region-locked stub when it
         // chews through a disable cycle). Cheap check every loop.
-        if (last == "allow" || last == "pin")
+        // none mode: the stub IS the healthy state — nothing to heal;
+        // re-assert the direct config only on the interval schedule.
+        if (last == "proxy" || last == "pin")
             && !goodconfig::installed_healthy()
         {
             log::info!("daemon: payload unhealthy in {last} mode — ensure");
@@ -154,16 +265,43 @@ pub fn run(args: Args) -> Result<()> {
 
         // 3. goodconfig schedule (fresh config fetch)
         if next_due(&mut next, args.interval) {
-            match goodconfig::run_once(&args.socks_listen, &args.gc_proxy, &last, false) {
-                Ok(s) => log::info!("goodconfig: {s}"),
-                Err(e) => log::warn!("goodconfig failed: {e}"),
+            if last == "direct" {
+                match goodconfig::run_once_direct() {
+                    Ok(s) => log::info!("goodconfig: {s}"),
+                    Err(e) => log::warn!("goodconfig failed: {e:?}"),
+                }
+            } else {
+                match goodconfig::run_once(&args.socks_listen, &args.gc_proxy, &last, false) {
+                    Ok(s) => log::info!("goodconfig: {s}"),
+                    Err(e) => log::warn!("goodconfig failed: {e:?}"),
+                }
+            }
+        }
+
+        // 4. NSP liveness: the daemon owns the lifecycle (local.nsp,
+        // KeepAlive=false — no launchd auto-respawn). Respawn if it
+        // died (crash, manual kill, job-disable cascade). Also assert
+        // the system job stays disabled and kill any un-injected spawn.
+        if next_due(&mut nsp_check, Duration::from_secs(10)) {
+            if !nsp_alive() {
+                log::warn!("daemon: NSP not running — respawning");
+                start_nsp();
             }
         }
         std::thread::sleep(Duration::from_secs(1));
     }
 }
 
-/// Current policyblock mode from config.toml ([policy].mode).
+/// pgrep-based liveness (the daemon must not depend on launchd state).
+fn nsp_alive() -> bool {
+    Command::new("pgrep")
+        .args(["-x", "networkserviceproxy"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Current policy mode from config.toml ([policy].mode).
 fn read_mode(path: &str) -> String {
     crate::conf::Daemon::load(path)
         .map(|c| c.policy.mode.trim().to_string())

@@ -75,7 +75,7 @@ enum Cmd {
         #[arg(long, default_value = "tokens/bundle.json")]
         bundle: String,
     },
-    /// Single launchd job: SOCKS5 + policyblock watcher + goodconfig
+    /// Single launchd job: SOCKS5 + policy watcher + goodconfig
     /// loop. Config: config.toml (listen, vendor, [policy].mode...).
     Daemon {
         #[arg(long, default_value = "config.toml")]

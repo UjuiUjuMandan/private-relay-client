@@ -435,7 +435,7 @@ bypass chain, all verified live:
 2. **Etag**: any stable string works (NSP only logs it on failure); ours
    = sha256(config) b64.
 3. **Tier force**: NSP's CSF subscription completion downgrades UserTier
-   to FREE (NSNumber 1) even when canUse=true. The policyblock dylib
+   to FREE (NSNumber 1) even when canUse=true. The policy dylib
    rewrites tier args (off mode → 1, allow/pin → 2; `TIERF` log lines).
 4. **Never post `com.apple.networkserviceproxy.reset`**: the reset
    handler destroys the injected payload.
@@ -449,7 +449,7 @@ bypass chain, all verified live:
 
 ## 14. Policyblock: takeover control
 
-`tools/policyblock/policyblock.dylib`, injected into NSP via
+`tools/policy/policy.dylib`, injected into NSP via
 `DYLD_INSERT_LIBRARIES` (fat arm64+arm64e; constructor log line
 `mode=… takeover=N pin=N` is the source of truth).
 
@@ -612,7 +612,7 @@ iCloud Private Relay toggle. Verified semantics:
    exact call that flips the status (found by enumerating NSP's own
    classes for /error|fail|incompat|status|report/ methods, then
    verified with a live Interceptor.replace during a pf cycle).
-   `policyblock.dylib` now stubs it in ALL modes (`our_reportSystem-
+   `policy.dylib` now stubs it in ALL modes (`our_reportSystem-
    Incompatibility`): pf on → swallowed (NOINCOMPAT in the unified
    log, 2 calls typical) → status stays Active → pf off → tunnel
    auto-recovers. pf is freely usable as a capture-window tool.
@@ -621,40 +621,70 @@ iCloud Private Relay toggle. Verified semantics:
    armed hooks. The Settings pane may need a restart afterwards; the
    service does not.
 
-## 17. Goal-1 verification: forcing and clipping "Not Supported" (Dec 5, 13:36→13:40)
+## 17. Producing native "Not Supported" — full recipe (verified 13:36, refined 18:47)
 
 To reproduce the native "Not Supported" state on demand
-(`tools/goodconfig/install_cn_stub.py`):
+(`tools/goodconfig/install_cn_stub.py`). **Four gates, all mandatory —
+miss one and NSP re-supports itself within seconds:**
 
-1. The region-locked stub never comes from the daemon's routes — BOTH
-   its fetch routes egress from supported regions (`[goodconfig]`
-   proxy = nexus:1681 → US, and the fallback = relayd's own SOCKS
-   listener → US). Only a DIRECT, no-proxy fetch (CN egress) returns
-   the 0-tier-2 stub. The script fetches direct, verifies the
-   signature, and installs it with the same `build_payload` as the
-   good flow.
-2. **The "Not Supported" display needs subscriber tier 2.** With
-   `POLICY` unset (off-branch tier force 1) NSP goes plain Disabled —
-   no Unsupported indicator. With `POLICY=allow` (tier pass-through,
-   nothing stubbed) the same stub yields
-   "Setting service status Subscriber Unsupported Region" — the
-   native state, toggle ON. So: kill the divert first (off reload —
-   account-safe), bootout relayd, install the stub, set POLICY=allow
-   (`sudo launchctl asuser 501 launchctl setenv POLICY allow` — a
-   shell's own `launchctl setenv` hits the wrong bootstrap domain),
-   restart NSP.
-3. **The clip (goodconfig.rs)**: allow-mode relayd detects
-   tier-2 == 0 within seconds ("payload unhealthy in allow mode —
-   ensure"), fetches via its proxy route (own SOCKS listener when
-   `[goodconfig] proxy` is commented — US egress, 19 tier-2
-   policies), installs, and NSP logs `SecKeyVerifySignature` +
-   **`Adding policies for proxied content`** — the actual kernel
-   divert-policy install. The enable-XPC (the Settings toggle) then
-   makes NSP re-read the fresh payload: "Setting service status
-   Active, previous service status Disabled", curl shows the relay
-   egress.
-4. **Spawn-refetch flap, self-healed**: right after an install the
-   spawned NSP can refetch DIRECT (CN) and briefly overwrite the
-   payload with the stub — unhealthy again ~6 s later. The daemon's
-   1 s self-heal loop re-installs; observed once, converged, same
-   guard model as PrivateRelayFix.
+1. **Stop the relayd daemon** — in allow mode it detects the 0-tier-2
+   stub as "unhealthy" within seconds and reinstalls the goodconfig
+   (its 1 s self-heal loop; same guard model as PrivateRelayFix):
+   `launchctl bootout gui/501/relayd`
+2. **Tear the divert down FIRST** (`launchctl setenv POLICY off`,
+   restart NSP, verify `curl trace` = home CN IP). If the divert is
+   still up, NSP's own config/token refetch rides the tunnel → source
+   IP = US relay egress → the server hands back the US config → NSP
+   re-supports itself instantly (observed 18:29–18:32: stub install
+   reverted within ~60 s; US-PST config etag `9c5f17a0` in the domain).
+   This self-sustaining loop IS the "Supported persists across
+   reboot" mechanism.
+3. **The stub only comes from a DIRECT fetch (CN egress)** — both
+   daemon routes egress supported regions (`[goodconfig]` proxy =
+   nexus:1681 → US; own SOCKS listener → US); only a direct no-proxy
+   fetch returns the 0-tier-2 stub. The script fetches direct,
+   verifies the signature, installs with the same `build_payload`.
+4. **Import the stub as user 501, never via sudo** — `sudo defaults
+   import` writes ROOT's defaults domain, invisible to NSP (uid 501);
+   the 18:37 attempt failed silently that way. Sequence (§16 order):
+   - `pkill -x networkserviceproxy` (SIGTERM → exit-flush lands)
+   - sleep 3
+   - `defaults import com.apple.networkserviceproxy /tmp/cn_stub.plist`
+     **as user v**
+   - `launchctl kickstart gui/501/com.apple.networkserviceproxy`
+5. **POLICY=allow, toggle ON** — the dylib must be passive. With
+   `POLICY` unset/off the tier force drives plain *Disabled* — no
+   Unsupported indicator. With `POLICY=allow` (pass-through, nothing
+   stubbed) the stub yields "Setting service status Subscriber
+   Unsupported Region" — the native state, toggle ON.
+
+Verify:
+- `defaults export com.apple.networkserviceproxy -` → the stub etag
+  (`Ory0QVf…`) present as a `$objects` STRING (not inside the big
+  config blob — string-level search only)
+- NSP log: Subscriber Unsupported Region; NO divert
+- `curl trace` = home CN IP
+- `NSPLastGeohash` in the domain = NSP's real Core Location cell
+  (`wmzk` = 33.1N/111.6E currently)
+
+Restore normal operation: `launchctl bootstrap gui/501
+~/Library/LaunchAgents/relayd.plist` (daemon back, mode=allow
+reinstalls the goodconfig → Active; the clip = §17 step 3 of goal-1:
+fetch via proxy route → US config, 19 tier-2 policies →
+`SecKeyVerifySignature` + `Adding policies for proxied content` →
+toggle XPC re-read → Active, curl shows the relay egress).
+
+## 20. CN-exit observation (user report, under investigation)
+
+Exit has been CN, but ONLY when: mask(-api).icloud.com manually
+pointed at `192.168.1.1` (router SNI proxy — passwall upstream, its
+own egress is US) and NSP self-transitions Not Supported → Supported
+under that path. Regionguard never reproduced it; a Supported state
+persisting across reboot exits US. Working hypothesis set:
+- NSP's own config fetch egress determines the returned region
+  (source-IP geolocation) → the flip-through-SNI-proxy returns a
+  CN-region config whose egress topology = CN POPs
+- Or hop-2 egress POP selection uses the client's `sec-ch-geohash`
+  (NSPLastGeohash = CN cell at flip time; different cell after
+  reboot → US POPs)
+Reproduction in progress using the §19 recipe.

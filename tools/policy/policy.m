@@ -46,7 +46,7 @@ static pthread_mutex_t g_loglock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *g_log = NULL;
 static FILE *mintlog(void) {
     if (!g_log) {
-        const char *p = getenv("POLICYBLOCK_LOG");
+        const char *p = getenv("POLICY_LOG");
         if (!p) p = "/Users/v/git/private-relay-client/tokens/mint_events.log";
         g_log = fopen(p, "a");
     }
@@ -108,24 +108,26 @@ static void our_reportSystemIncompatibility(id self, SEL _cmd) {
     wline("NOINCOMPAT", (const unsigned char *)"reportSystemIncompatibility swallowed", 36);
 }
 
-// ---- tier force: rewrite any tier arg to 2 (SUBSCRIBER) ----
-static int g_takeover = 0;  // ENV2/ENV3: takeover allowed -> tier forcing on
+// ---- tier force: rewrite the tier arg per mode ----
+static int g_takeover = 0;  // takeover modes -> tier forcing active
 static IMP g_orig_setUserTier = NULL, g_orig_setUserTier2 = NULL, g_orig_setUserPrefTier = NULL;
 static id our_force2(id val) {
     // Tier force is mode-gated:
-    //   pin   → force 2 (disable flow sets 1; we bounce it back so NSP
-    //           never reports Disabled — the reverse of nothing)
-    //   allow → pass-through (the user must be able to toggle off)
-    //   off   → force 1: NSP goes Disabled — the spawn reconcile is the
-    //           ONLY proven kill of an established kernel divert. The
-    //           upward "service Disabled" report is stubbed so the
-    //           ACCOUNT-level iPR toggle is never flipped off (it
-    //           otherwise syncs off and the Settings switch shows off
-    //           even while pin works, forcing a manual re-toggle).
-    static int s_mode = -1; // -1 unknown, 0 off, 1 allow, 2 pin
+    //   pin    → force 2 (the disable flow sets 1; we bounce it back so
+    //            NSP never goes Disabled — divert + toggle stay on)
+    //   proxy  → pass-through (the user must be able to toggle off)
+    //   direct → pass-through
+    //   off    → force 1: NSP goes Disabled — the spawn reconcile is
+    //            the ONLY proven kill of an established kernel divert;
+    //            nothing is stubbed, so the Disabled report reaches the
+    //            account stack and the iPR toggle flips OFF.
+    static int s_mode = -1; // -1 unknown, 0 off, 1 passive, 2 pin
     if (s_mode < 0) {
         const char *m = getenv("POLICY");
-        s_mode = (m && strcmp(m, "pin") == 0) ? 2 : (m && strcmp(m, "allow") == 0) ? 1 : 0;
+        s_mode = (m && strcmp(m, "pin") == 0) ? 2
+               : (m && (strcmp(m, "allow") == 0 || strcmp(m, "proxy") == 0 ||
+                        strcmp(m, "direct") == 0)) ? 1
+               : 0;
     }
     @try {
         if ([val isKindOfClass:[NSNumber class]]) {
@@ -153,7 +155,7 @@ static void our_setTier(id self, SEL _cmd, id val) {
 
 // ---- geohash override: NSP derives sec-ch-geohash from Core Location;
 // a CN geohash may gate the vendor/path selection (region-gated single-
-// hop paths). POLICYBLOCK_GEOHASH=<geohash> forces it everywhere.
+// hop paths). POLICY_GEOHASH=<geohash> forces it everywhere.
 static NSString *g_geohash = nil;
 static IMP g_orig_geohashFromLocation = NULL;
 static IMP g_orig_setLastGeohash = NULL;
@@ -573,26 +575,31 @@ static void policyblock_init(void) {
     // Wireshark/tshark. Set before any session is created.
     setenv("SSLKEYLOGFILE", "/tmp/nspkeys.log", 1);
     // Takeover control — single env var:
-    //   POLICY=allow → ENV 2: capture-only, everything intact
-    //   POLICY=pin   → ENV 3: remove*/disable paths stubbed (the
-    //                       divert cannot be torn down once up);
-    //                       installers stay intact
-    //   (unset / any other value) → off: nothing stubbed; the
-    //                       tier→FREE force alone keeps NSP Disabled
+    //   POLICY=proxy  → passive: capture-only, everything intact
+    //   POLICY=direct → passive (same as proxy; the daemon's direct
+    //                   fetch mode)
+    //   POLICY=allow  → legacy passive alias
+    //   POLICY=pin    → remove*/disable paths stubbed (the divert
+    //                   cannot be torn down once up); installers stay
+    //                   intact; the Disabled report is stubbed so the
+    //                   toggle stays ON
+    //   (unset / any other value) → off: nothing stubbed; the tier→FREE
+    //                   force keeps NSP Disabled; the Disabled report
+    //                   reaches the account stack → the toggle flips
+    //                   OFF and stays off
     const char *mode = getenv("POLICY");
-    int takeover = (mode && (strcmp(mode, "allow") == 0 || strcmp(mode, "pin") == 0));
+    int takeover = (mode && (strcmp(mode, "allow") == 0 || strcmp(mode, "proxy") == 0 ||
+                             strcmp(mode, "direct") == 0 || strcmp(mode, "pin") == 0));
     int pin = (mode && strcmp(mode, "pin") == 0);
     g_takeover = takeover;
     // Stub policy, per mode:
-    //   pin  → remove*/disable paths stubbed: once the divert is up,
-    //          nothing can tear it back down. Installers stay live.
-    //   off  → "reportServiceDisabledShouldReport:" stubbed: NSP still
-    //          transitions to Disabled internally (tier forced to 1 —
-    //          the reconcile removes the kernel divert policies), but
-    //          the account stack never hears "Disabled", so the iPR
-    //          Settings toggle stays ON. Installers stay live: NSP's
-    //          disable flow goes through them.
-    //   allow→ nothing stubbed.
+    //   pin  → remove* paths stubbed: once the divert is up, nothing
+    //          can tear it back down; installers stay live; the
+    //          Disabled report is stubbed so the toggle stays ON.
+    //   off  → nothing stubbed: NSP transitions Disabled (tier forced
+    //          to 1 — the reconcile removes the kernel divert policies)
+    //          and the account stack HEARS it → the toggle flips OFF.
+    //   proxy/direct → nothing stubbed (toggle left as is).
     int blocked = 0;
     if (pin) {
         static const char *removes[] = {
@@ -605,7 +612,6 @@ static void policyblock_init(void) {
             Method m = class_getInstanceMethod(C, sel_registerName(removes[i]));
             if (m) { method_setImplementation(m, (IMP)stub_imp); blocked++; }
         }
-    } else if (!takeover) {
         Class SSM = objc_getClass("NSPServiceStatusManager");
         Method m = SSM ? class_getInstanceMethod(SSM, sel_registerName("reportServiceDisabledShouldReport:")) : NULL;
         if (m) { method_setImplementation(m, (IMP)stub_imp); blocked++; }
@@ -625,11 +631,11 @@ static void policyblock_init(void) {
             blocked++;
         }
     }
-    // geohash override (POLICYBLOCK_GEOHASH): force NSP's derived geohash
+    // geohash override (POLICY_GEOHASH): force NSP's derived geohash
     // (Core Location → CN here) to a chosen cell so region-gated vendor
     // path selection can be tested.
     {
-        const char *gh = getenv("POLICYBLOCK_GEOHASH");
+        const char *gh = getenv("POLICY_GEOHASH");
         if (gh && *gh) {
             g_geohash = [NSString stringWithUTF8String:gh];
             Class LM = objc_getClass("NSPPrivacyProxyLocationMonitor");

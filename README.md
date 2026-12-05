@@ -41,7 +41,7 @@ apps → SOCKS5 (18083) → CONNECT (PrivateToken/PrivacyToken) → relay edge �
 | **End-to-end tunnel** (CONNECT → real TLS 1.3 → HTTP through relay) | ✅ proven daily (Fastly/Cloudflare/Akamai edges) |
 | Token bundle export from Mac (companion) | ✅ `tools/hooks/token_xpc.py` (xpc_data_create hook) → `tokens/bundle.json` |
 | **Rust client: SOCKS5 + MASQUE** | ✅ working (`relayd`) |
-| Single-launchd daemon (`relayd daemon`) | ✅ SOCKS5 + policyblock watcher + periodic goodconfig install |
+| Single-launchd daemon (`relayd daemon`) | ✅ SOCKS5 + policy watcher + periodic goodconfig install |
 | Known-good config installer (pure Rust: fetch → ECDSA verify → bplist build → `defaults` import) | ✅ `src/goodconfig.rs` + `src/payload.rs` |
 | Binary-plist reader/writer | ✅ `src/bplist.rs` (validated against live NSP exports) |
 | Self-minting tokens off Apple hardware | ❌ **impossible** — issuance is gated on Secure Enclave attestation (mTLS client cert `PrivacyProxy-*-ucrt` for the TOKEN path; SE-signed BAA block for the BAA path). See RESEARCH.md §11. |
@@ -56,14 +56,14 @@ subscribed Mac (token capture, one-off)         this machine
 │    (com.apple.           │  (tokens + BAA)    │  ├─ policy watcher: config.toml      │
 │     networkserviceproxy) │                    │  │   [policy].mode → POLICY env →    │
 └──────────────────────────┘                    │  │   NSP restart                     │
-      + policyblock.dylib (injected)            │  └─ goodconfig loop: fetch → verify  │
+      + policy.dylib (injected)            │  └─ goodconfig loop: fetch → verify  │
          dumps token stores to the unified log  │      → build → install payload       │
                                                  └──────────────────────────────────────┘
 ```
 
 Token flow: Apple issues tokens to the subscribed Mac (Secure Enclave-gated). Tokens are
 **bearer credentials** — redemption never checks the client. The Mac companion exports
-them; the relayd client spends them anywhere. While NSP runs with `policyblock.dylib`
+them; the relayd client spends them anywhere. While NSP runs with `policy.dylib`
 injected, every activation re-dumps the token stores to the unified log, and the
 daemon hot-swaps them into its relay pool.
 
@@ -111,7 +111,7 @@ refresh  = 21600  # token bundle refresh, seconds (0 = off)
 
 [policy]
 mode  = "pin"      # off | allow | pin
-dylib = "tools/policyblock/policyblock.dylib"
+dylib = "tools/policy/policy.dylib"
 
 # Route for the goodconfig config download (optional).
 # Empty/absent = through relayd's own SOCKS listener (the relay itself).
@@ -174,7 +174,7 @@ tools/fetch_config.py   standalone config fetch + verify + parse
 tools/hooks/token_xpc.py Mac in-memory token capture (xpc_data_create hook)
 tools/build_bundle.py   hook log → vendor-attributed bundle.json
 tools/mint_tokens.py    RSABSSA blind + fetchAuthTokens client (works up to the SE wall)
-tools/policyblock/      DYLD_INSERT dylib: env1/2/3 takeover control for NSP
+tools/policy/      DYLD_INSERT dylib: env1/2/3 takeover control for NSP
 tools/probes/           wire PoCs (historic)
 research/               captures, papers (mobihoc25_privacy_promises_unmasked.pdf)
 RESEARCH.md             full protocol notes
@@ -186,5 +186,5 @@ internal/login/         Go RSABSSA core (RFC 9474) — still used by mint toolin
 - Tokens rotate ~daily; re-export from the Mac when `relayd tokens` shows stale expiry.
 - Geolocation follows the token's issuing region + optional `--geohash` hint.
 - Not affiliated with Apple; requires an existing iCloud+ subscription (token issuance).
-- The system-side half (NSP payload, tier forcing, policyblock) only ever runs on the
+- The system-side half (NSP payload, tier forcing, policy) only ever runs on the
   subscribed Mac; the SOCKS5 client itself is platform-independent.
