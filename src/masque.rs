@@ -1398,13 +1398,17 @@ pub async fn dial_chained(o: &Options, origin: &str) -> Result<Tunnel> {
         h2_dial_over(tls, &mut hop, &egress_host_port).await?
     };
 
-    // TLS to the egress edge across the ingress pipe — CF's masque edges
-    // require the RFC 7250 RPK offer; Akamai's masque takes the Go-mimicry hello.
+    // TLS to the egress edge across the ingress pipe — keyed on the
+    // EGRESS host, not the ingress: CF's masque edges require the RFC
+    // 7250 RPK offer, Fastly's masque edge wants a CA-cert hello, Akamai
+    // takes the Go-mimicry hello. (Keying on o.host broke the fastly
+    // inner leg: the ingress (mask) chose rpk_config for an edge that
+    // rejects RPK.)
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let cfg = if o.host.contains("akaquill") || o.host.contains("akadns") {
-        crate::tls::relay_config(None, provider.clone())?
-    } else {
+    let cfg = if egress_host.contains("cloudflare") || egress_host.contains("apple-relay") {
         crate::tls::rpk_config(None, provider.clone())?
+    } else {
+        crate::tls::relay_config(None, provider.clone())?
     };
     let connector = TlsConnector::from(Arc::new(cfg));
     let name = ServerName::try_from(egress_host.clone())

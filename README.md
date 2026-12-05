@@ -58,26 +58,31 @@ tokens in `tokens/bundle.json`:
 | **Cloudflare → Cloudflare, h2** (TCP 443) | ✅ | repeatable |
 | **Fastly → Fastly, h2** (TCP 2495) | ✅ | 200 + real origin flight |
 | **Fastly → Fastly, h3** (UDP 2495) | ❌ | edge closes any CONNECT (`H3_GENERAL_PROTOCOL_ERROR`) — no h3 CONNECT service |
-| **Akamai → Akamai, h2** | ❌ | edge accepts the h2 session (TLS + SETTINGS + WU ack) but drops the CONNECT — token-gated edge state |
+| **Akamai → Akamai, h2** | ✅ | 200 + tunnel + real origin flight (204) — the earlier ❌ was a **stale-token artifact**; re-verified with a fresh bundle |
 | **Akamai → Akamai, h3** (UDP 443) | ❌ | CONNECT → 400 with an empty header block, for ANY method (GET too, no token), while the identical GET on cp4 answers 403 → edge-side h3 request-path gate |
 | **Apple → Apple-native, h2** (chained) | ❌ | ingress 403s any CONNECT with `:authority` = apple-relay (not on the ingress CONNECT allowlist — cp4/fastly 200, apple-relay 403; PAT-only, dual-token, PAT-only-single-hop all 403) |
 | **Apple → Apple-native, h3** (chained masque) | ❌ | the native §25 CONNECT-UDP masque shape (RFC 9298 `:path`) → 403: the masque gate requires a **PrivacyPass device PAT** (SE-gated issuance — same wall as §11 self-minting); our PrivateToken is valid for plain CONNECT but not for the masque hop. Also fixed: the masque path was malformed (`{host:port}` segment → 400) — RFC 9298 `{host}/{port}/` now in `dial_quic` |
-| **Apple → Akamai, h2** (chained) | ? untested | expected ❌ — the same token-gated Akamai edge state that refuses the h3 chain; hop-1 auth is the Apple PAT either way |
-| **Apple → Akamai, h3** (chained) | ❌ | chained to the refusing Akamai edge state |
+| **Apple → Akamai, h2** (chained) | ✅ | 200 + `next-hop="2606:4700::6810:85e5"` + tunnel + origin flight — with FRESH Akamai tokens (`b2a20c50`); the earlier token-gated refusals were stale-token artifacts |
+| **Apple → Akamai, h3** (chained) | ❌ | hop-1 200, inner TLS to akaquill negotiates h2 + cert-verify ok, then **peer closes without close_notify** (2× consistent) — the Akamai inner edge drops the raw-pipe session |
 | **Apple → Cloudflare, h2** (chained) | ✅ | verified end-to-end: h2 ingress CONNECT cp4 → inner TLS (RPK) → h2 CONNECT origin (CF token) → real origin flight (204). The UDP-block fallback NSP itself uses |
-| **Apple → Cloudflare, h3** (chained) | ⚠ | CONNECT 200 + next-hop CF:443, but the raw pipe hits CF's TLS:443 (CF masque is QUIC-only) → structurally unsupported this way |
-| **Apple → Fastly, h2** (chained) | ? untested | expected ✅ — the h2 chain is vendor-agnostic (hop-1 Apple PAT, inner leg = vendor edge + vendor PAT); one kickstart away from verification |
+| **Apple → Cloudflare, h3** (chained) | ✅ | hop-1 200 → inner TLS → CONNECT origin → real origin flight (204) — the earlier "CF masque is QUIC-only" verdict was a stale-token artifact |
+| **Apple → Fastly, h2** (chained) | ✅ | hop-1 200 + `next-hop=[2a04:4e42:fd0::945]:2495` → inner TLS (CA) → h2 CONNECT origin → 204 |
 | **Apple → Fastly, h3** (chained) | ✅ | 200 + `next-hop fastly:2495` + real origin flight |
 
 Practical picks (`--vendor` / `--entry apple --exit <vendor>`):
 - `--vendor CloudFlare` — the default; h3 single-hop, most reliable
-- `--vendor Fastly` — h2 over TCP 2495 (`Fastly_OHTTP_Relay` PAT store)
-- `--entry apple --exit fastly|cloudflare` — the chained two-hop with Apple PAT ingress (h3 or the h2 fallback)
+- `--vendor Akamai` — h2 single-hop (fresh tokens required — Akamai PATs go stale hard)
+- `--entry apple --exit cloudflare|akamai|fastly` — the chained two-hop with Apple PAT ingress, h3 or the h2 fallback
 - Apple → Apple-native is **walled**: the ingress 403s apple-relay
   CONNECT targets, and the native §25 masque hop requires a
   PrivacyPass device PAT (SE-gated). NSP's own default route remains
   Apple-exclusive; relayd's `--exit apple` implements the shapes and
   documents exactly where the walls are.
+
+**Token freshness dominates the matrix**: with a stale bundle the
+Akamai cells (and the Apple→Cloudflare h3 chain) all flip to
+refusals/401s. Refresh the bundle (`tools/refresh_bundle.py`) before
+judging a route.
 
 Full protocol-level detail (including the edge-side failure signatures)
 in RESEARCH.md §11.
