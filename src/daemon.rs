@@ -226,6 +226,12 @@ fn ensure_payload(args: &Args, mode: &str) {
 }
 
 pub fn run(args: Args) -> Result<()> {
+    // config watcher state: mtime-gated — stat() only (no data read,
+    // no parse) unless the file actually changed. 1 s poll of a stat
+    // is metadata-only; a full read+serde parse 3600×/hour is not.
+    let mut last_mtime = std::fs::metadata(&args.conf_file)
+        .and_then(|m| m.modified())
+        .ok();
     let mut last = read_mode(&args.conf_file);
     let mut next = Some(std::time::Instant::now() + args.interval);
     let mut nsp_check = Some(std::time::Instant::now());
@@ -244,15 +250,22 @@ pub fn run(args: Args) -> Result<()> {
     ensure_for(&args, &last);
 
     loop {
-        // 1. policy mode watcher (1 s poll — the file is tiny)
-        let m = read_mode(&args.conf_file);
-        if m != last {
-            log::info!("daemon: policy mode {last:?} → {m:?}: restart NSP");
-            last = m.clone();
-            apply_mode(&last, args.uid, &args.geohash);
-            ensure_for(&args, &m);
-            if last == "direct" {
-                next = Some(std::time::Instant::now() + args.interval);
+        // 1. policy mode watcher (1 s poll, mtime-gated: the file is
+        // parsed only when its modification time changed)
+        let mtime = std::fs::metadata(&args.conf_file)
+            .and_then(|m| m.modified())
+            .ok();
+        if mtime != last_mtime {
+            last_mtime = mtime;
+            let m = read_mode(&args.conf_file);
+            if !m.is_empty() && m != last {
+                log::info!("daemon: policy mode {last:?} → {m:?}: restart NSP");
+                last = m.clone();
+                apply_mode(&last, args.uid, &args.geohash);
+                ensure_for(&args, &m);
+                if last == "direct" {
+                    next = Some(std::time::Instant::now() + args.interval);
+                }
             }
         }
 
