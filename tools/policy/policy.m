@@ -461,7 +461,15 @@ static id our_dataTask(id self, SEL _cmd, id requestOrURL, void (^handler)(NSDat
             }
         }
         if (!g_goodcfg) load_goodcfg();
-        if (g_goodcfg) {
+        // Legacy mint-era interception: fail fetchConfigFile so NSP falls
+        // back to the stored config. The daemon gates this per mode:
+        //   proxy/pin/off → FAIL NSP's own refetches (a direct refetch
+        //     would replace the installed config and flip the state)
+        //   direct        → NSP's own fetch must work (the daemon sets
+        //     no fetch config of its own beyond the region-native one)
+        // POLICY_FETCHFAIL must be exactly "1" (never set to "0").
+        if (g_goodcfg && getenv("POLICY_FETCHFAIL")
+            && strcmp(getenv("POLICY_FETCHFAIL"), "1") == 0) {
             id url;
             if (g_sel_url && _cmd == g_sel_url) {
                 url = requestOrURL;

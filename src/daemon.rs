@@ -76,6 +76,12 @@ fn apply_mode(mode: &str, uid: u32, geohash: &str) {
         "DYLD_INSERT_LIBRARIES",
         "/Users/v/git/private-relay-client/tools/policy/policy.dylib",
     ]);
+    // fetch-fail gate per mode (see policy.m): proxy/pin/off fail NSP's
+    // own refetches so the installed config stays; direct lets NSP fetch.
+    match mode {
+        "proxy" | "pin" | "off" => lc(&["setenv", "POLICY_FETCHFAIL", "1"]),
+        _ => lc(&["unsetenv", "POLICY_FETCHFAIL"]),
+    }
     match mode {
         // allow: passive dylib (no tier force, no stubs). pin: divert
         // immortalization. none: also passive — the region-native state
