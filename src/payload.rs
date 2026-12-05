@@ -19,11 +19,11 @@ pub fn etag_b64(cfg: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(h)
 }
 
-fn core_data_now() -> f64 {
+fn unix_now() -> f64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    now.as_secs_f64() - 978_307_200.0 // Core Data epoch (2001-01-01)
+    now.as_secs_f64()
 }
 
 /// Explicit object-table builder. index 0 = "$null" (plistlib
@@ -70,6 +70,36 @@ impl AB {
     fn array(&mut self, refs: &[u64]) -> u64 {
         self.push(Val::Array(refs.iter().map(|r| Val::Uid(*r)).collect()))
     }
+    /// keyed-archive dict: every Val::Uid value is written as a
+    /// UID-marker OBJECT (0x80) that NSKeyedUnarchiver resolves
+    /// through $objects — Apple's form. A direct ref (plain `dict`)
+    /// makes NSP read "(etag was (null))" / "value for key
+    /// (signature) is not an object". Scalars stay direct.
+    fn dict_keyed(&mut self, kv: &[(&str, Val)]) -> u64 {
+        let mut keyrefs = Vec::with_capacity(kv.len());
+        let mut valrefs = Vec::with_capacity(kv.len());
+        for (k, v) in kv {
+            keyrefs.push(self.str(k));
+            let vi = match v {
+                Val::Uid(i) => self.push(Val::Uid(*i)),
+                other => {
+                    self.o.push(other.clone());
+                    (self.o.len() - 1) as u64
+                }
+            };
+            valrefs.push(vi);
+        }
+        self.push(Val::VDict { keyrefs, valrefs })
+    }
+    /// keyed-archive array (NSMutableArray NS.objects): elements are
+    /// refs to UID-marker objects, matching Apple's archives.
+    fn array_keyed(&mut self, refs: &[u64]) -> u64 {
+        let mut elems = Vec::with_capacity(refs.len());
+        for r in refs {
+            elems.push(self.push(Val::Uid(*r)));
+        }
+        self.push(Val::Array(elems.iter().map(|i| Val::Uid(*i)).collect()))
+    }
     fn push(&mut self, v: Val) -> u64 {
         self.o.push(v);
         (self.o.len() - 1) as u64
@@ -79,66 +109,43 @@ impl AB {
     }
 }
 
-/// NSMutableArray $class object:
-///   { "$classname": "NSMutableArray", "$classes": [NSMutableArray, NSArray, NSObject] }
-fn mutable_array_class(b: &mut AB) -> u64 {
-    let nsm = b.str("NSMutableArray");
-    let nsarray = b.str("NSArray");
-    let nsobject = b.str("NSObject");
-    let arr = b.array(&[nsm, nsarray, nsobject]);
-    let classes = b.str("$classes");
-    let classname = b.str("$classname");
-    b.dict(&[
-        ("$classname", Val::Uid(classname)),
-        ("$classes", Val::Uid(arr)),
-    ])
-}
-
-/// NSDate {NS.time: <real>, $class: NSDate class}
-fn date_object(b: &mut AB, t: f64) -> u64 {
-    let clsname = b.str("NSDate");
-    let cls = b.dict(&[("$classname", Val::Uid(clsname))]);
-    let time = b.real(t);
-    b.dict(&[("NS.time", Val::Uid(time)), ("$class", Val::Uid(cls))])
-}
-
-
-/// Build the NSPSignatureInfo archive; returns bplist bytes.
-/// $top  = {certificates: Uid(1), signature: Uid(6), signatureAlgorithm: 1}
-/// $objects = [$null, {NS.objects:[2,3,4],$class:5}, cert0, cert1,
-///             cert2, NSMutableArray class, sig]
+/// Build the NSPSignatureInfo archive — an exact port of
+/// tools/goodconfig/goodconfig.py build_payload() (plistlib output,
+/// verified live: NSP logged SecKeyVerifySignature and installed the
+/// policies).
 fn nsp_signature_info(cfg_sig: &[u8], certs: &[Vec<u8>]) -> Result<Vec<u8>> {
     if certs.len() < 3 {
         bail!("need 3 certificates, got {}", certs.len());
     }
-    let mut b = AB::new();
-    let cls = mutable_array_class(&mut b);
+    let mut b = AB::new(); // $objects[0] = '$null' (required placeholder)
     let c0 = b.data(&certs[0]);
     let c1 = b.data(&certs[1]);
     let c2 = b.data(&certs[2]);
     let sigobj = b.data(cfg_sig);
-    let certs_arr = b.array(&[c0, c1, c2]);
-    let certdict = b.dict(&[
-        ("NS.objects", Val::Array(
-            vec![Val::Uid(c0), Val::Uid(c1), Val::Uid(c2)])),
-        ("$class", Val::Uid(cls)),
+    // {$classname: "NSMutableArray", $classes: [NSMutableArray, NSArray, NSObject]}
+    let nsm = b.str("NSMutableArray");
+    let nsarray = b.str("NSArray");
+    let nsobject = b.str("NSObject");
+    let classes = b.array(&[nsm, nsarray, nsobject]);
+    let cls_arr = b.dict(&[
+        ("$classname", Val::Uid(nsm)),
+        ("$classes", Val::Uid(classes)),
     ]);
-    let _ = certs_arr;
-    let salg = b.str("signatureAlgorithm");
-    let scerts = b.str("certificates");
-    let ssig = b.str("signature");
-    let salgval = b.push(Val::Int(1));
-    let top = b.dict(&[
+    // {$class: <UID marker>, NS.objects: [UID markers to the 3 certs]}
+    let certs_arr = b.array_keyed(&[c0, c1, c2]);
+    let cls_marker = b.push(Val::Uid(cls_arr));
+    let certdict = b.dict(&[
+        ("NS.objects", Val::Uid(certs_arr)),
+        ("$class", Val::Uid(cls_marker)),
+    ]);
+    let top = b.dict_keyed(&[
         ("certificates", Val::Uid(certdict)),
         ("signature", Val::Uid(sigobj)),
-        ("signatureAlgorithm", Val::Uid(salgval)),
+        ("signatureAlgorithm", Val::Int(1)),
     ]);
-    let _ = salg;
-    let _ = scerts;
-    let _ = ssig;
-    let objrefs: Vec<Val> = (1..b.o.len() as u64).map(Val::Uid).collect();
+    let objrefs: Vec<Val> = (0..b.o.len() as u64).map(Val::Uid).collect();
     let objs = b.push(Val::Array(objrefs));
-    let version = b.push(Val::Int(100000));
+    let version = b.int(100000);
     let archiver = b.str("NSKeyedArchiver");
     let arch = b.dict(&[
         ("$version", Val::Uid(version)),
@@ -157,7 +164,9 @@ pub fn build_and_install(
     sig: &[u8],
     certs: &[Vec<u8>],
 ) -> Result<String> {
-    let nsp_cfg = nsp_configuration(cfg, &etag_b64(cfg));
+    // the python script's proven form: sha256-b64 of the config
+    let etag = etag_b64(cfg);
+    let nsp_cfg = nsp_configuration(cfg, &etag);
     let nsp_sig = nsp_signature_info(sig, certs)?;
 
     // live keys to preserve
@@ -207,45 +216,44 @@ pub fn build_and_install(
     if !imp.success() {
         bail!("defaults import failed");
     }
-    Ok(format!("installed etag {}...", &etag_b64(cfg)[..12]))
+    Ok(format!("installed etag {}...", &etag[..12.min(etag.len())]))
 }
 
-/// Build the NSPConfiguration archive; returns bplist bytes.
+/// Build the NSPConfiguration archive — an exact port of
+/// tools/goodconfig/goodconfig.py build_payload() (plistlib output,
+/// verified live: NSP logged SecKeyVerifySignature and installed the
+/// policies).
 pub fn nsp_configuration(cfg: &[u8], etag: &str) -> Vec<u8> {
-    let mut b = AB::new();
-    let cls = mutable_array_class(&mut b);
-
-    // $top — every value is a Uid into $objects (indices follow).
-    // Objects (indices 1..) mirror build_payload's nsp_objs:
-    //   1: 1
-    //   2: true
-    //   3: "mask-api.icloud.com"        (ServerHost)
-    //   4: cfg                          (ProxyConfigurationData)
-    //   5: 2                            (enabled)
-    //   6: 268303596                    (ProxyTrafficState)
-    //   7: etag                         (Etag)
-    //   8: 0
-    //   9: NSDate                        (timestamp)
-    //   10: 0
-    //   11: false
-    //   12: NSMutableArray class
-    let one = b.push(Val::Int(1));
+    let mut b = AB::new(); // $objects[0] = '$null' (required placeholder)
+    // $objects mirrors the python script's nsp_objs:
+    //   1: 1, 2: true, 3: host, 4: cfg, 5: 2, 6: 268303596,
+    //   7: etag, 8: 0 (Epoch), 9: NSDate, 10: 0, 11: false
+    let one = b.int(1);
     let tru = b.push(Val::Bool(true));
     let host = b.str("mask-api.icloud.com");
     let cfgblob = b.data(cfg);
-    let enabled = b.push(Val::Int(2));
-    let traffic = b.push(Val::Int(268303596));
+    let tier = b.int(2);
+    let traffic = b.int(268303596);
     let etagobj = b.str(etag);
-    let zero = b.push(Val::Int(0));
-    let ts = date_object(&mut b, core_data_now());
-    let zero2 = b.push(Val::Int(0));
+    let zero = b.int(0);
+    // NSDate with INLINE $classname/$classes and
+    // NS.time = unix-now − 2629746 — the python form NSP accepted
+    let ndate = b.str("NSDate");
+    let nsobject = b.str("NSObject");
+    let dclasses = b.array(&[ndate, nsobject]);
+    let ts = b.dict(&[
+        ("NS.time", Val::Real(unix_now() - 2629746.0)),
+        ("$classname", Val::Uid(ndate)),
+        ("$classes", Val::Uid(dclasses)),
+    ]);
+    let zero2 = b.int(0);
     let fals = b.push(Val::Bool(false));
 
     // $top values (Uid refs into the object list above)
     let u = |i: u64| Val::Uid(i);
-    let top = b.dict(&[
+    let top = b.dict_keyed(&[
         ("AnyAppEnabledDate", u(0)),
-        ("Epoch", u(8)),
+        ("Epoch", u(zero)),
         ("Etag", u(etagobj)),
         ("GeohashOverride", u(0)),
         ("GeohashSharingEnabled", u(one)),
@@ -258,7 +266,7 @@ pub fn nsp_configuration(cfg: &[u8], etag: &str) -> Vec<u8> {
         ("PrivacyProxyConfigurationServerPort", u(0)),
         ("PrivateAccessTokensAllowTools", u(0)),
         ("PrivateAccessTokensEnabled", u(one)),
-        ("ProxyAccountType", u(enabled)),
+        ("ProxyAccountType", u(tier)),
         ("ProxyAccountUnlimited", u(fals)),
         ("ProxyConfiguration", u(0)),
         ("ProxyConfigurationData", u(cfgblob)),
@@ -266,34 +274,29 @@ pub fn nsp_configuration(cfg: &[u8], etag: &str) -> Vec<u8> {
         ("ResetTomorrowDate", u(0)),
         ("SubscriberEnabledFromNonSettingsApp", u(zero2)),
         ("TrialConfigVersion", u(0)),
-        ("UserPreferredTier", u(enabled)),
-        ("UserTier", u(enabled)),
+        ("UserPreferredTier", u(tier)),
+        ("UserTier", u(tier)),
         ("WillResetSubscriberTierTomorrow", u(fals)),
         ("diskVersion", Val::Int(DISK_VERSION)),
-        ("enabled", u(enabled)),
+        ("enabled", u(tru)),
         ("persist-metrics", u(0)),
         ("resurrectionDate", u(0)),
         ("timestamp", u(0)),
         ("version", u(one)),
     ]);
-    let _ = (tru, cls);
 
-    // $objects array = all objects 1..N (skip the leading $null)
-    let objrefs: Vec<Val> = (1..b.o.len() as u64).map(u).collect();
+    // $objects array = ALL objects 0..N INCLUDING the leading '$null' —
+    // NSKeyedUnarchiver requires the null placeholder at $objects[0].
+    let objrefs: Vec<Val> = (0..b.o.len() as u64).map(u).collect();
     let objs = b.push(Val::Array(objrefs));
-    let version = b.push(Val::Int(100000));
+    let version = b.int(100000);
     let archiver = b.str("NSKeyedArchiver");
-    let stop = b.str("$top");
-    let sversion = b.str("$version");
-    let sarchiver = b.str("$archiver");
-    let sobjects = b.str("$objects");
     let arch = b.dict(&[
         ("$version", u(version)),
         ("$archiver", u(archiver)),
         ("$top", u(top)),
         ("$objects", u(objs)),
     ]);
-    let _ = (stop, sversion, sarchiver, sobjects);
 
     bplist::write(&b.finish(), arch as usize)
 }

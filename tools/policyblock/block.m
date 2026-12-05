@@ -1,7 +1,11 @@
 // policyblock.m — loaded into networkserviceproxy via DYLD_INSERT_LIBRARIES.
-// 1. BLOCKS the user-facing divert-policy installers of NSPPrivacyProxyPolicyHandler
-//    (kernel flow-divert never installed → no DNS/Safari/HTTP takeover), while NSP
-//    stays Active and mints tokens.
+// 1. Mode-gated policy control (POLICY env, set by relayd):
+//      pin   → remove*/disable paths stubbed + tier forced 2: once the
+//              divert is up, nothing can tear it back down
+//      allow → everything intact (user can toggle)
+//      off   → tier forced 1 + the upward "Disabled" report swallowed:
+//              NSP tears the divert down internally, but the account
+//              iPR toggle is never flipped off
 // 2. CAPTURES each mint cycle to a log file so the bundle can be assembled without
 //    any user traffic:
 //      REQ <hex>   — fetchAuthTokens request body (keyID f2 + EMs f3)
@@ -98,7 +102,12 @@ static id our_force2(id val) {
     //   pin   → force 2 (disable flow sets 1; we bounce it back so NSP
     //           never reports Disabled — the reverse of nothing)
     //   allow → pass-through (the user must be able to toggle off)
-    //   off   → force 1 (auto-off: any enable flips straight back)
+    //   off   → force 1: NSP goes Disabled — the spawn reconcile is the
+    //           ONLY proven kill of an established kernel divert. The
+    //           upward "service Disabled" report is stubbed so the
+    //           ACCOUNT-level iPR toggle is never flipped off (it
+    //           otherwise syncs off and the Settings switch shows off
+    //           even while pin works, forcing a manual re-toggle).
     static int s_mode = -1; // -1 unknown, 0 off, 1 allow, 2 pin
     if (s_mode < 0) {
         const char *m = getenv("POLICY");
@@ -521,36 +530,29 @@ static void policyblock_init(void) {
     Class C = objc_getClass("NSPPrivacyProxyPolicyHandler");
     if (!C) return;
 
-    const char *sels[] = {
-        "addObliviousProxyAgent:processes:hostname:",
-        "addProxiedContentAgent:maps:",
-        "addPreferredProxy:agentUUID:withDomainFilter:",
-        "addNetworkDiscoveryProxyAgent:with:",
-    };
     // Takeover control — single env var:
-    //   POLICY=allow → ENV 2: capture-only, installers intact
-    //   POLICY=pin   → ENV 3: installers intact AND remove*/disable
-    //                       paths stubbed (toggle cannot turn it off)
-    //   (unset / any other value) → ENV 1: block takeover (stub the 4
-    //                       installers)
+    //   POLICY=allow → ENV 2: capture-only, everything intact
+    //   POLICY=pin   → ENV 3: remove*/disable paths stubbed (the
+    //                       divert cannot be torn down once up);
+    //                       installers stay intact
+    //   (unset / any other value) → off: nothing stubbed; the
+    //                       tier→FREE force alone keeps NSP Disabled
     const char *mode = getenv("POLICY");
     int takeover = (mode && (strcmp(mode, "allow") == 0 || strcmp(mode, "pin") == 0));
     int pin = (mode && strcmp(mode, "pin") == 0);
     g_takeover = takeover;
-    // Installer stubs: ONLY in pin mode (where the remove* paths are
-    // also stubbed, so NSP's bookkeeping stays consistent). In off
-    // mode the installers MUST pass through: NSP's disable flow goes
-    // through the same methods, and stubbing them wedges the NE
-    // provider (routes stuck → no network until NSP is restarted).
-    // Off mode relies on the tier→FREE force alone: NSP reports
-    // Disabled and never enables.
+    // Stub policy, per mode:
+    //   pin  → remove*/disable paths stubbed: once the divert is up,
+    //          nothing can tear it back down. Installers stay live.
+    //   off  → "reportServiceDisabledShouldReport:" stubbed: NSP still
+    //          transitions to Disabled internally (tier forced to 1 —
+    //          the reconcile removes the kernel divert policies), but
+    //          the account stack never hears "Disabled", so the iPR
+    //          Settings toggle stays ON. Installers stay live: NSP's
+    //          disable flow goes through them.
+    //   allow→ nothing stubbed.
     int blocked = 0;
     if (pin) {
-        for (unsigned long i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
-            SEL s = sel_registerName(sels[i]);
-            Method m = class_getInstanceMethod(C, s);
-            if (m) { method_setImplementation(m, (IMP)stub_imp); blocked++; }
-        }
         static const char *removes[] = {
             "removePreferredProxy:apply:",
             "removeObliviousProxyAgent:forHostname:apply:",
@@ -561,6 +563,10 @@ static void policyblock_init(void) {
             Method m = class_getInstanceMethod(C, sel_registerName(removes[i]));
             if (m) { method_setImplementation(m, (IMP)stub_imp); blocked++; }
         }
+    } else if (!takeover) {
+        Class SSM = objc_getClass("NSPServiceStatusManager");
+        Method m = SSM ? class_getInstanceMethod(SSM, sel_registerName("reportServiceDisabledShouldReport:")) : NULL;
+        if (m) { method_setImplementation(m, (IMP)stub_imp); blocked++; }
     }
     NSLog(@"[policyblock] mode=%s takeover=%d pin=%d", mode ? mode : "(unset)", takeover, pin);
     g_slide = _dyld_get_image_vmaddr_slide(0);

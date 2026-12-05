@@ -30,15 +30,17 @@ pub struct Args {
     pub uid: u32,
 }
 
-fn restart_nsp() {
-    // SIGTERM first (clean NSP exit — it flushes GOOD state and tears
-    // its NE session down properly), then start. `kickstart -k` does
-    // a hard kill that leaves the NE session wedged (spawned NSP
-    // fails its config decode → no divert).
+fn pkill_nsp() {
+    // SIGTERM only (clean NSP exit — its in-memory prefs flush lands
+    // NOW, before any install; `kickstart -k` does a hard kill that
+    // leaves the NE session wedged). NSP stays down until start_nsp.
     let _ = std::process::Command::new("pkill")
         .args(["-x", "networkserviceproxy"])
         .status();
     std::thread::sleep(Duration::from_secs(3));
+}
+
+fn start_nsp() {
     let _ = std::process::Command::new("launchctl")
         .args([
             "kickstart",
@@ -74,7 +76,13 @@ fn apply_mode(mode: &str, uid: u32) {
 ///   3. start NSP    → spawn reads the fresh import
 fn ensure_payload(args: &Args, mode: &str) {
     for round in 1..=3 {
-        restart_nsp();          // flush + clean exit of the old NSP
+        // SIGTERM the running NSP FIRST: its exit-flush (whatever it
+        // held) lands now. Keep NSP DOWN while fetching+installing —
+        // an NSP spawned on the old domain sits in Unsupported Region
+        // and refetches/writes the region-locked stub; killing it
+        // AFTER the install lets that flush revert the fresh install
+        // (observed live: install → ~10s → unhealthy → install flap).
+        pkill_nsp();
         std::thread::sleep(Duration::from_secs(8));
         match goodconfig::run_once(&args.socks_listen, &args.gc_proxy, mode, true) {
             Ok(s) => log::info!("goodconfig (round {round}): {s}"),
@@ -82,16 +90,17 @@ fn ensure_payload(args: &Args, mode: &str) {
         }
         if goodconfig::installed_healthy() {
             log::info!("goodconfig: payload healthy (round {round})");
-            // the just-started NSP may still have raced the import
-            // (decode-error lines at spawn). One more clean restart
-            // so the running process reads the healthy domain.
-            restart_nsp();
+            // the ONLY spawn of the round happens AFTER the install:
+            // NSP reads the healthy domain, and nothing dies after
+            // the install to flush over it.
+            start_nsp();
             std::thread::sleep(Duration::from_secs(5));
             return;
         }
         std::thread::sleep(Duration::from_secs(10));
     }
     log::warn!("goodconfig: payload still unhealthy after 3 rounds");
+    start_nsp(); // never leave NSP down
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -104,8 +113,10 @@ pub fn run(args: Args) -> Result<()> {
     // it once at startup so the config takes effect.
     apply_mode(&last, args.uid);
     // NSP flushes its in-memory prefs on exit; a dying process can
-    // clobber a fresh import. Flush first, then ensure the payload.
-    restart_nsp();
+    // clobber a fresh import. Flush first (NSP stays down — the
+    // ensure_payload install starts it again after landing the
+    // payload, so the spawn also picks up the env change).
+    pkill_nsp();
     std::thread::sleep(Duration::from_secs(5));
     ensure_payload(&args, &last);
 

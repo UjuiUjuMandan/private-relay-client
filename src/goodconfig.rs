@@ -9,6 +9,7 @@ use std::process::Command;
 pub const DOMAIN: &str = "com.apple.networkserviceproxy";
 pub const DISK_VERSION: i64 = 24; // macOS 26.6 build expects 24 (27 = macOS 27 builds)
 const URL: &str = "https://mask-api.icloud.com/v6_2/fetchConfigFile";
+const TIERS_HELPER: &str = "/Users/v/git/PrivateRelayFix/bin/nsp-tiers-prebuilt";
 
 /// One install run: fetch via relayd's SOCKS listener, verify,
 /// install. `mode` comes from config.toml ([policy].mode); `force`
@@ -152,18 +153,16 @@ fn verify_sig(cfg: &[u8], sig: &[u8], leaf: &[u8]) -> Result<bool> {
 /// Count tier-2 policies via the prebuilt helper.
 fn tier_count(cfg: &[u8]) -> Result<usize> {
     std::fs::write("/tmp/gc_cfg.pb", cfg)?;
-    let r = Command::new("/Users/v/git/PrivateRelayFix/bin/nsp-tiers-prebuilt")
-        .arg("/tmp/gc_cfg.pb")
-        .output()?;
+    let r = Command::new(TIERS_HELPER).arg("/tmp/gc_cfg.pb").output()?;
     Ok(String::from_utf8_lossy(&r.stdout).trim().parse().unwrap_or(0))
 }
 
 /// Healthy = NSPConfiguration installed with a real config blob,
-/// UserTier == 2, >=1 tier-2 policy in the blob.
-/// True when the domain holds a decodable payload with tier=2 and a
-/// real (>1000 B) config blob. Used by the daemon to verify an install
-/// actually stuck (NSP flushes its own prefs on exit and can clobber a
-/// fresh import).
+/// UserTier == 2, >=1 tier-2 policy in the blob. Used by the daemon
+/// to verify an install actually stuck (NSP flushes its own prefs on
+/// exit and can clobber a fresh import — and its own CN-egress
+/// refetch installs a tier-2 full-size blob with 0 tier-2 policies,
+/// the region-locked stub).
 pub fn installed_healthy() -> bool {
     let out = match Command::new("defaults").args(["export", DOMAIN, "-"]).output() {
         Ok(o) if o.status.success() => o.stdout,
@@ -188,10 +187,87 @@ pub fn installed_healthy() -> bool {
     };
     let Ok(arch) = crate::bplist::parse(cfgblob) else { return false };
     let Ok((top, objs)) = crate::bplist::archive(&arch) else { return false };
+    // NSP-decodeability guards — mirror NSP's exact on-disk failures.
+    // A direct (non-UID) $top value is the old broken form; and after
+    // NSP REJECTS a config it nulls the etag in memory, so its
+    // exit-flush persists an archive whose Etag resolves to '$null'
+    // ("etag was (null)"). The marker must resolve to a real string.
+    if !matches!(top.get("Etag"), Some(crate::bplist::Val::Uid(_))) {
+        return false;
+    }
+    let etag_ok = top
+        .get("Etag")
+        .and_then(|t| t.deref(objs).as_str())
+        .map(|e| !e.is_empty() && e != "$null")
+        .unwrap_or(false);
+    if !etag_ok {
+        return false;
+    }
     let tier = top.get("UserTier").map(|t| t.deref(objs).as_int()).flatten();
-    let pcd = top
+    let Some(cfg) = top
         .get("ProxyConfigurationData")
-        .map(|t| t.deref(objs).as_data().map(|b| b.len()).unwrap_or(0))
-        .unwrap_or(0);
-    tier == Some(2) && pcd > 1000
+        .and_then(|t| t.deref(objs).as_data())
+    else {
+        return false;
+    };
+    if tier != Some(2) || cfg.len() <= 1000 {
+        return false;
+    }
+    // The signature info must decode the way NSP reads it:
+    // signature → bytes, certificates → an NSMutableArray of ≥3
+    // certs. A broken $class dict ($classname pointing at the
+    // '$classname' KEY string instead of the class name) produced
+    // "No valid certificates to verify signed configuration" while
+    // every other value still resolved fine.
+    let Some(sigblob) = d.get("NSPSignatureInfo").and_then(|x| x.as_data()) else {
+        return false;
+    };
+    let Ok(sarch) = crate::bplist::parse(sigblob) else { return false };
+    let Ok((stop, sobjs)) = crate::bplist::archive(&sarch) else { return false };
+    let sig_ok = stop
+        .get("signature")
+        .and_then(|t| t.deref(sobjs).as_data())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    let Some(certsdict) = stop
+        .get("certificates")
+        .and_then(|t| t.deref(sobjs).as_dict())
+    else {
+        return false;
+    };
+    let class_ok = certsdict
+        .get("$class")
+        .and_then(|t| t.deref(sobjs).as_dict())
+        .and_then(|c| c.get("$classname"))
+        .and_then(|n| n.as_str())
+        == Some("NSMutableArray");
+    let mut certs = 0usize;
+    if let Some(crate::bplist::Val::Array(items)) =
+        certsdict.get("NS.objects").map(|t| t.deref(sobjs))
+    {
+        for it in items {
+            if it.deref(sobjs).as_data().map(|b| b.len() > 100).unwrap_or(false) {
+                certs += 1;
+            }
+        }
+    }
+    if !sig_ok || !class_ok || certs < 3 {
+        return false;
+    }
+    // The tier-2 policy count is the real discriminator: NSP's own
+    // CN-egress refetch installs a tier==2, full-size blob with ZERO
+    // tier-2 policies (region-locked stub). The cheap checks alone
+    // call it healthy while NSP sits in Unsupported Region.
+    std::fs::write("/tmp/gc_health.pb", cfg).is_ok()
+        && Command::new(TIERS_HELPER)
+            .arg("/tmp/gc_health.pb")
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(0)
+                    >= 1
+            })
+            .unwrap_or(false)
 }

@@ -512,3 +512,77 @@ Verified after fix:
   (pin stubs the remove* paths too) — one-time cleanup: mode=off cycle, or
   trace which layer intercepts the direct curl (system egress is proxied
   through the user's own stack, so attribute carefully).
+
+## 16. Kernel divert lifecycle — how to kill it (verified Dec 5, 13:02)
+
+All observed live on macOS 26.6 (25G72), NSP pids 19287→31792:
+
+1. **The divert outlives the NSP process.** SIGTERM on an Active NSP does
+   NOT release the kernel flow-divert: the data path stays programmed
+   (curl still egresses via the relay minutes later, with NO networkserviceproxy
+   running). NE session teardown ≠ flow-divert release.
+2. **The orphaned divert then rots.** With no userspace servant, connects
+   through it eventually fail with `connect ... port 80 ... failed:
+   No such file or directory` (ENOENT from flowdivert with no handler) —
+   the worst state: neither direct nor relay works. Plain HTTP is fully
+   captured, so nothing can connect on port 80 at all.
+3. **pin-mode stubs make the divert immortal.** With POLICY=pin the dylib
+   stubs the remove*/disable paths of NSPPrivacyProxyPolicyHandler in
+   EVERY NSP instance → no process can ever tear the divert down. The
+   divert survived 4+ NSP respawns while pin was set.
+4. **A fresh NSP spawn RECONCILES — under three conditions** (all verified
+   at 13:02, local IP restored, connects OK):
+   a. pin stubs OFF — `POLICY` unset (daemon `apply_mode` in off mode does
+      `launchctl unsetenv POLICY` from the GUI domain);
+   b. a VALID on-disk payload — the spawn must pass signature validation
+      (`SecKeyVerifySignature`); a spawn that fails ("Unable to verify …")
+      or has no config just defers its fetch ("path is not satisfied",
+      retry 86400 s) and never reconciles the stale session;
+   c. desired state Disabled — tier forced to 1 (off-mode dylib force,
+      `TIERF tier=1 ok`) → the fresh NSP adopts the NE session, sees
+      Disabled, removes the divert.
+5. **Verified kill procedure**: valid goodconfig payload installed →
+   `launchctl unsetenv POLICY` (or daemon mode=off reload) →
+   `pkill -x networkserviceproxy` + `launchctl kickstart -k`-free kickstart
+   → fresh spawn validates, reconciles, goes Disabled →
+   `curl -4 cp.cloudflare.com/cdn-cgi/trace` shows the local ISP IP.
+6. "Adding policies for oblivious agent …" log lines are OHTTP agent
+   registrations, NOT the divert. The divert probe is the curl above:
+   local IP = no divert; relay/US IP = divert up; ENOENT = orphaned divert.
+
+This resolves the §14-era OPEN item: the mode=off cycle does clean the
+stale divert — but only because off mode unsets POLICY (stubs off) AND
+keeps a valid payload on disk so the fresh spawn reconciles instead of
+deferring. A no-payload off state leaves orphans in place.
+
+7. **The iPR Settings toggle is ACCOUNT-level state, separate from NSP.**
+   A valid payload + POLICY=pin + NSP validation does not flip it, and a
+   Disabled NSP *reports* "service Disabled" upward via
+   `-[NSPServiceStatusManager reportServiceDisabledShouldReport:]` — the
+   account stack then syncs the toggle OFF (the Settings switch shows
+   off even while the divert works). Fix (verified 13:22–13:24): in off
+   mode the dylib stubs that one report method. NSP still transitions
+   to Disabled internally (the reconcile — the divert kill — runs in
+   the status-change handler), but the account never hears "Disabled",
+   so the toggle stays ON and a pin reload re-engages the divert with
+   NO manual toggling. Note the Settings pane caches its state: quit
+   System Settings (Cmd+Q) and reopen to see the true account state.
+8. **Kill verified twice**: 13:02 from the orphaned-ENOENT state
+   (manual pkill+kickstart), and 13:06 from a fully-serviced Active
+   divert via the real acceptance gesture (config.toml mode=off →
+   bootout+bootstrap relayd → apply_mode unsets POLICY → NSP respawns,
+   validates the Rust-built payload, tier forced to 1, reconciles →
+   curl shows the local ISP IP both times).
+9. **The installer-stub off variant is a DEAD END.** Stubbing the four
+   add* policy installers in off mode (NSP stays Active, status 6,
+   0 policies) does NOT remove an established divert: the spawn-time
+   reconcile only re-adds oblivious agents; divert policies that match
+   the desired state are left untouched. The 13:16 "success" of that
+   variant was a misattribution — the divert was already dead from the
+   13:06 Disabled kill. The Disabled transition is the only proven kill.
+10. **Full self-contained cycle, verified 13:22→13:24**: off reload →
+    `blocked 1` (report stub) + tier forced 1 → Disabled reconcile →
+    curl local IP; pin reload → tier forced 2, `SecKeyVerifySignature`,
+    "Setting service status Active" → divert auto-engaged, curl relay
+    IP — zero manual interaction, and the iPR toggle stayed ON
+    (confirmed in Settings after a fresh pane open).
