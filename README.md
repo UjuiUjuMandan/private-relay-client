@@ -207,7 +207,6 @@ tools/probes/           wire PoCs (historic)
 tools/probe_fastly_h3.py aioquic CONNECT-variant probe (Fastly h3)
 research/               captures, papers (mobihoc25_privacy_promises_unmasked.pdf)
 RESEARCH.md             full protocol notes
-internal/login/         Go RSABSSA core (RFC 9474) — still used by mint tooling
 ```
 
 ## Notes & limits
