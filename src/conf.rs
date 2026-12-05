@@ -1,6 +1,5 @@
 //! config.toml — the daemon's single config file. Replaces CLI-flag
-//! piles and the tools/policy/mode file (which stays as a
-//! written mirror for `cat` introspection and the manual env.sh).
+//! piles and the legacy tools/policy/mode mirror (removed).
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
