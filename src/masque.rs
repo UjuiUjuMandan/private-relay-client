@@ -1236,13 +1236,14 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
         }
     });
     let mut req = if o.connect_udp {
-        // Native NSP shape (§25): CONNECT-UDP — egress edge+port in :path,
-        // capsule protocol on, PAT-authenticated ingress hop. We mirror the
-        // shape with our own token (the real NSP uses a PrivacyPass PAT).
-        let path = format!(
-            "/.well-known/masque/udp/{}/",
-            o.connect_target.as_deref().unwrap_or(origin)
-        );
+        // Native NSP shape (§25): CONNECT-UDP — RFC 9298 path is
+        // /.well-known/masque/udp/{host}/{port}/ (slash-separated — a
+        // {host:port} segment answers 400).
+        let target = o.connect_target.as_deref().unwrap_or(origin);
+        let path = match target.rsplit_once(':') {
+            Some((h, p)) => format!("/.well-known/masque/udp/{h}/{p}/"),
+            None => format!("/.well-known/masque/udp/{target}/443/"),
+        };
         http::Request::builder()
             .method("CONNECT")
             .uri(format!("https://{}{}", o.sni(), path))
@@ -1414,11 +1415,24 @@ pub async fn dial_chained(o: &Options, origin: &str) -> Result<Tunnel> {
         .with_context(|| format!("tls over ingress to {egress_host}"))?;
 
     // standard h2 CONNECT to the origin with the exit token
+    // Apple→Apple-native: the apple-relay edge re-uses the Apple PAT as
+    // its credential (the RSABSSA Apple_Relay token answers 403 there).
+    let apple_native = o.connect_target.as_deref()
+        .map(|t| t.contains("apple-relay.apple.com") || t.contains("apple-native-relay.apple.com"))
+        .unwrap_or(false);
     let mut inner = Options {
         host: egress_host_port.clone(),
         server_name: Some(egress_host),
-        scheme: o.scheme2.clone().unwrap_or_else(|| "PrivacyToken".into()),
-        token_b64: o.token2_b64.clone().unwrap_or_default(),
+        scheme: if apple_native {
+            o.scheme.clone()
+        } else {
+            o.scheme2.clone().unwrap_or_else(|| "PrivacyToken".into())
+        },
+        token_b64: if apple_native {
+            o.token_b64.clone()
+        } else {
+            o.token2_b64.clone().unwrap_or_default()
+        },
         geohash: o.geohash.clone(),
         ..Default::default()
     };

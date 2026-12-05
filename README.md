@@ -60,8 +60,8 @@ tokens in `tokens/bundle.json`:
 | **Fastly → Fastly, h3** (UDP 2495) | ❌ | edge closes any CONNECT (`H3_GENERAL_PROTOCOL_ERROR`) — no h3 CONNECT service |
 | **Akamai → Akamai, h2** | ❌ | edge accepts the h2 session (TLS + SETTINGS + WU ack) but drops the CONNECT — token-gated edge state |
 | **Akamai → Akamai, h3** (UDP 443) | ❌ | CONNECT → 400 with an empty header block, for ANY method (GET too, no token), while the identical GET on cp4 answers 403 → edge-side h3 request-path gate |
-| **Apple → Apple-native, h2** (chained) | ⚠ not implemented | NSP's own default (`apple-relay.apple.com` / `apple-native-relay.apple.com`, egress `2a09:bac`); both `Apple_Relay`/`Apple_Native_Relay` token stores ship in the bundle but `build_pool` doesn't chain to them yet |
-| **Apple → Apple-native, h3** (chained) | ⚠ not implemented | same as above over the QUIC/h3 ingress |
+| **Apple → Apple-native, h2** (chained) | ❌ | ingress 403s any CONNECT with `:authority` = apple-relay (not on the ingress CONNECT allowlist — cp4/fastly 200, apple-relay 403; PAT-only, dual-token, PAT-only-single-hop all 403) |
+| **Apple → Apple-native, h3** (chained masque) | ❌ | the native §25 CONNECT-UDP masque shape (RFC 9298 `:path`) → 403: the masque gate requires a **PrivacyPass device PAT** (SE-gated issuance — same wall as §11 self-minting); our PrivateToken is valid for plain CONNECT but not for the masque hop. Also fixed: the masque path was malformed (`{host:port}` segment → 400) — RFC 9298 `{host}/{port}/` now in `dial_quic` |
 | **Apple → Akamai, h2** (chained) | ? untested | expected ❌ — the same token-gated Akamai edge state that refuses the h3 chain; hop-1 auth is the Apple PAT either way |
 | **Apple → Akamai, h3** (chained) | ❌ | chained to the refusing Akamai edge state |
 | **Apple → Cloudflare, h2** (chained) | ✅ | verified end-to-end: h2 ingress CONNECT cp4 → inner TLS (RPK) → h2 CONNECT origin (CF token) → real origin flight (204). The UDP-block fallback NSP itself uses |
@@ -73,8 +73,11 @@ Practical picks (`--vendor` / `--entry apple --exit <vendor>`):
 - `--vendor CloudFlare` — the default; h3 single-hop, most reliable
 - `--vendor Fastly` — h2 over TCP 2495 (`Fastly_OHTTP_Relay` PAT store)
 - `--entry apple --exit fastly|cloudflare` — the chained two-hop with Apple PAT ingress (h3 or the h2 fallback)
-- Apple → Apple-native is the one **unimplemented** route (NSP's own
-  default, egress `2a09:bac`) — closing it completes full NSP parity.
+- Apple → Apple-native is **walled**: the ingress 403s apple-relay
+  CONNECT targets, and the native §25 masque hop requires a
+  PrivacyPass device PAT (SE-gated). NSP's own default route remains
+  Apple-exclusive; relayd's `--exit apple` implements the shapes and
+  documents exactly where the walls are.
 
 Full protocol-level detail (including the edge-side failure signatures)
 in RESEARCH.md §11.

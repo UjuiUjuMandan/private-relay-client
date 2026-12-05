@@ -194,11 +194,20 @@ fn build_pool_inner(
             log::info!("exit unspecified: auto-selected {e:?} (freshest exit token)");
             e
         });
-        if !["fastly", "cloudflare", "akamai"].contains(&exit.as_str()) {
-            bail!("--exit {exit:?} not one of fastly|cloudflare|akamai");
+        if !["fastly", "cloudflare", "akamai", "apple"].contains(&exit.as_str()) {
+            bail!("--exit {exit:?} not one of fastly|cloudflare|akamai|apple");
         }
         let apple = tokens::best_for(&blobs, "Apple")?;
-        let ex = tokens::best_for(&blobs, &store_for(&title_vendor(&exit)))?;
+        // Apple→Apple-native: chain to Apple's own relay edge instead of a
+        // CDN — the "let Apple choose" route (NSP's own default).
+        let (exit_vendor, ex) = if exit == "apple" {
+            // PAT-only hop-1: the apple-relay edge sits behind the ingress
+            // next-hop selection; no second proxy-authorization.
+            ("Apple_Relay".to_string(), apple)
+        } else {
+            let e = tokens::best_for(&blobs, &store_for(&title_vendor(&exit)))?;
+            (title_vendor(&exit), e)
+        };
         let edges = config::by_vendor(servers, "Apple");
         if edges.is_empty() {
             bail!("no Apple ingress entries in config");
@@ -217,9 +226,9 @@ fn build_pool_inner(
                 rpk: true,
                 tls_pin: config::pin_spki(srv).ok().flatten(),
                 quic: h3,
-                connect_udp: false, // requires a live PrivacyPass device PAT (§25); plain CONNECT works today
+                connect_udp: exit == "apple", // §25 masque shape: :path = /.well-known/masque/udp/<apple-relay>/443/
                 // §25: CONNECT-UDP — egress edge+port live in :path.
-                connect_target: Some(exit_edge_host(servers, &exit)),
+                connect_target: Some(exit_edge_host(servers, &exit_vendor)),
                 ..Default::default()
             });
         }
