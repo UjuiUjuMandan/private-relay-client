@@ -31,6 +31,13 @@ apps → SOCKS5 (18083) → CONNECT (PrivateToken/PrivacyToken) → relay edge �
 > Apple's single-use claim), tokens are portable bearer credentials, and geolocation
 > is spoofable via valid tokens.
 
+A local Apple → Cloudflare test also observed reuse across separate relay
+sessions. Before the first scheduled Keychain re-export, `relayd` logged
+161 successful SOCKS5 CONNECTs, each with a fresh HTTP/3 ingress and HTTP/2
+egress session. The bundle stayed the same and neither token expired or was
+rejected, so the client kept selecting the same token for each hop during
+that interval. This result covers the tested route and time window.
+
 ## Status
 
 | Piece | State |
