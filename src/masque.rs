@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use base64::Engine;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -29,6 +28,8 @@ pub struct Options {
     pub geohash: Option<String>,
     pub listener_id: Option<String>,
     pub tls_pin: Option<Vec<u8>>,
+    pub tls_pins: Vec<Vec<u8>>,
+    pub verification: Verification,
     /// Offer the RFC 7250 rpk extension (Apple ingress / CF cp* edges).
     pub rpk: bool,
     /// Dial the edge over QUIC/h3 (quinn + h3 crate) instead of TCP/h2.
@@ -37,6 +38,7 @@ pub struct Options {
     /// Authority for the CONNECT request. Apple ingress chains to the exit
     /// edge (CONNECT uri = egress edge, §18); CDN entries CONNECT the origin.
     pub connect_target: Option<String>,
+    pub egress_tls: Option<EgressTls>,
     /// Native NSP shape: CONNECT-UDP (RFC 9298) — :method CONNECT with
     /// :protocol=connect-udp and :path=/.well-known/masque/udp/<egress>/port/,
     /// capsule protocol on, egress in the path (§25).
@@ -44,11 +46,155 @@ pub struct Options {
 }
 
 impl Options {
+    fn pins(&self) -> Vec<Vec<u8>> {
+        self.tls_pin.iter().chain(&self.tls_pins).cloned().collect()
+    }
+
     fn sni(&self) -> String {
         self.server_name
             .clone()
             .unwrap_or_else(|| host_of(&self.host))
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Verification {
+    #[default]
+    Legacy,
+    Pinned,
+    WebPki,
+}
+
+impl std::fmt::Display for Verification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Legacy => "legacy",
+            Self::Pinned => "public-key pin",
+            Self::WebPki => "Web PKI and hostname",
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EgressTls {
+    rpk: bool,
+    pins: Vec<Vec<u8>>,
+    verification: Verification,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hop {
+    Direct,
+    Ingress,
+    Egress,
+}
+
+impl std::fmt::Display for Hop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Direct => "relay",
+            Self::Ingress => "ingress",
+            Self::Egress => "egress",
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("relay rejected CONNECT: :status {status}")]
+pub struct ConnectRejection {
+    pub status: u16,
+}
+
+pub fn is_token_rejection(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ConnectRejection>().is_some_and(|e| e.status == 401)
+}
+
+pub fn rejected_hop(error: &anyhow::Error) -> Option<Hop> {
+    is_token_rejection(error).then(|| error.downcast_ref::<Hop>().copied().unwrap_or(Hop::Direct))
+}
+
+fn endpoint_verification(host: &str, rpk: bool, pins: &[Vec<u8>]) -> Result<Verification> {
+    if rpk && pins.is_empty() {
+        bail!("raw-public-key relay {host} needs at least one TLS pin");
+    }
+    // The production Fastly MASQUE endpoints serve a CA-issued TLS certificate
+    // whose key can differ from Apple's config pins. Authenticate the hostname
+    // directly for that service. This is decided before any handshake.
+    if !rpk && (pins.is_empty() || host_of(host).ends_with(".exp.fastly-masque.net")) {
+        Ok(Verification::WebPki)
+    } else {
+        Ok(Verification::Pinned)
+    }
+}
+
+impl Options {
+    pub fn authenticate_relays(&mut self) -> Result<()> {
+        self.verification = endpoint_verification(&self.host, self.rpk, &self.pins())?;
+        if let Some(target) = &self.connect_target {
+            let egress = self.egress_tls.as_mut().context("missing configured egress TLS endpoint")?;
+            egress.verification = endpoint_verification(target, egress.rpk, &egress.pins)?;
+        }
+        Ok(())
+    }
+
+    pub fn describe_route(&self) -> String {
+        let transport = if self.quic { "h3" } else { "h2" };
+        let entry = format!("{} ({transport}, {})", self.host, self.verification);
+        match (&self.connect_target, &self.egress_tls) {
+            (Some(target), Some(egress)) => format!("{entry} -> {target} (h2, {})", egress.verification),
+            _ => entry,
+        }
+    }
+}
+
+pub fn single_hop_edges(
+    servers: &[crate::config::Server],
+    vendor: &str,
+    geohash: &str,
+    h3: bool,
+) -> Result<Vec<Options>> {
+    use crate::config::{by_vendor, host_port, pins_spki, vendor_list};
+    let edges = by_vendor(servers, vendor);
+    if edges.is_empty() {
+        bail!("vendor {vendor:?} not in config (available: {})", vendor_list(servers));
+    }
+    edges.into_iter().map(|server| {
+        let host = host_port(server)?;
+        Ok(Options {
+            rpk: vendor.eq_ignore_ascii_case("CloudFlare") || host_of(&host).ends_with(".cloudflare.com"),
+            host,
+            geohash: (!geohash.is_empty()).then(|| geohash.to_string()),
+            tls_pins: pins_spki(server)?,
+            quic: h3,
+            ..Default::default()
+        })
+    }).collect()
+}
+
+pub fn chained_edges(
+    servers: &[crate::config::Server],
+    exit_vendor: &str,
+    apple_native: bool,
+    geohash: &str,
+    h3: bool,
+) -> Result<Vec<Options>> {
+    use crate::config::{by_vendor, host_port, pins_spki};
+    let egress = by_vendor(servers, exit_vendor).into_iter().next()
+        .with_context(|| format!("egress vendor {exit_vendor:?} not in relay config"))?;
+    let target = host_port(egress)?;
+    let tls = EgressTls {
+        rpk: host_of(&target).ends_with(".cloudflare.com") || apple_native,
+        pins: pins_spki(egress)?,
+        verification: Verification::Legacy,
+    };
+    let mut ingress = single_hop_edges(servers, "Apple", geohash, h3)?;
+    for edge in &mut ingress {
+        edge.rpk = true;
+        edge.connect_target = Some(target.clone());
+        edge.egress_tls = Some(tls.clone());
+        edge.connect_udp = apple_native;
+    }
+    Ok(ingress)
 }
 
 pub fn host_of(host_port: &str) -> String {
@@ -110,6 +256,41 @@ fn frame_bytes(typ: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
 // ---------------- HPACK (via hpack crate) ----------------
 
 type Header = (Vec<u8>, Vec<u8>);
+
+fn decode_h2_status(mut payload: Vec<u8>) -> Result<u16> {
+    let first = payload.first().copied();
+    let mut decoded = Vec::new();
+    let mut decoder = httlib_hpack::Decoder::default();
+    if let Err(error) = decoder.decode(&mut payload, &mut decoded) {
+        log::debug!("hpack decode failed: {error:?}");
+    }
+    if let Some((_, value, _)) = decoded.iter().find(|(name, _, _)| name == b":status") {
+        return Ok(http::StatusCode::from_bytes(value).context("invalid h2 CONNECT status")?.as_u16());
+    }
+    // Some relay responses use a static status index followed by headers this
+    // decoder cannot process. Only fall back to unambiguous HPACK indexes.
+    match first {
+        Some(0x88) => Ok(200),
+        Some(0x89) => Ok(204),
+        Some(0x8a) => Ok(206),
+        Some(0x8b) => Ok(304),
+        Some(0x8c) => Ok(400),
+        Some(0x8d) => Ok(404),
+        Some(0x8e) => Ok(500),
+        _ => bail!("missing h2 CONNECT status"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn decodes_h2_literal_401_without_treating_missing_status_as_auth() {
+    // Literal without indexing, indexed name :status (8), value "401".
+    assert_eq!(decode_h2_status(vec![0x08, 3, b'4', b'0', b'1']).unwrap(), 401);
+    assert_eq!(decode_h2_status(vec![0x88]).unwrap(), 200);
+    assert!(decode_h2_status(Vec::new()).is_err());
+    assert!(!is_token_rejection(&anyhow!("transport error mentioning 401")));
+    assert!(is_token_rejection(&anyhow::Error::new(ConnectRejection { status: 401 }).context("relay dial")));
+}
 
 fn h(name: &str, v: &str) -> Header {
     (name.as_bytes().to_vec(), v.as_bytes().to_vec())
@@ -244,6 +425,22 @@ impl AsyncWrite for Tunnel {
     }
 }
 
+fn endpoint_tls(
+    rpk: bool, pins: Vec<Vec<u8>>, verification: Verification,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<rustls::ClientConfig> {
+    let strict = matches!(verification, Verification::Pinned);
+    if matches!(verification, Verification::WebPki) {
+        let mut cfg = crate::tls::webpki_config(provider)?;
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        Ok(cfg)
+    } else if rpk {
+        crate::tls::rpk_config_with_pins(pins, provider, strict)
+    } else {
+        crate::tls::relay_config_with_pins(pins, provider, strict)
+    }
+}
+
 /// Dial the relay edge and open one CONNECT tunnel to `origin`.
 /// TLS handshake to the entry edge (RPK or CA config per Options), with the
 /// post-handshake drive that keeps tokio-rustls from stranding the client
@@ -254,12 +451,7 @@ async fn tls_to_edge<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 ) -> Result<tokio_rustls::client::TlsStream<S>> {
     let sni = o.sni();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut cfg = if o.rpk {
-        crate::tls::rpk_config(o.tls_pin.clone(), provider)
-    } else {
-        crate::tls::relay_config(o.tls_pin.clone(), provider)
-    }
-    .context("tls config")?;
+    let mut cfg = endpoint_tls(o.rpk, o.pins(), o.verification, provider).context("tls config")?;
     if std::env::var("SSLKEYLOGFILE").is_ok() {
         cfg.key_log = Arc::new(rustls::KeyLogFile::new());
     }
@@ -356,11 +548,6 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
         )
         .map_err(|e| anyhow!("hpack encode: {e:?}"))?;
     }
-    log::debug!(
-        "hpack block ({}B): {}",
-        hdr_block.len(),
-        hex::encode(&hdr_block)
-    );
     out.extend_from_slice(&frame_bytes(TYPE_HEADERS, 0x4, 1, &hdr_block)); // END_HEADERS
                                                                            // send the connection preface/settings and the HEADERS as separate TLS
                                                                            // records (the Go client writes them as separate Write calls; Akamai's
@@ -384,9 +571,8 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
 
     // read the response HEADERS
     let status;
-    let mut got: Vec<Header> = Vec::new();
     loop {
-        let mut f =
+        let f =
             match tokio::time::timeout(std::time::Duration::from_secs(10), read_frame(&mut tls))
                 .await
             {
@@ -411,50 +597,7 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
                 if f.stream != 1 {
                     continue;
                 }
-                let mut dec = httlib_hpack::Decoder::default();
-                let mut decoded: Vec<(Vec<u8>, Vec<u8>, u8)> = Vec::new();
-                log::debug!("HEADERS raw payload: {}", hex::encode(&f.payload));
-                match dec.decode_exact(&mut f.payload, &mut decoded) {
-                    Ok(n) => log::debug!("decoded {n} headers"),
-                    Err(e) => log::debug!("hpack decode failed: {e:?}"),
-                }
-                log::debug!("decoded list: {} entries", decoded.len());
-                if got.is_empty() {
-                    // minimal fallback: indexed :status (static idx 8 = 200,
-                    // 9 = 204, 10 = 206, 11 = 304, 12 = 400, 13 = 404, 14 = 500)
-                    if let Some(&first) = f.payload.first() {
-                        if first & 0x80 != 0 {
-                            let idx = (first & 0x7f) as usize;
-                            let statuses =
-                                [8, 200, 9, 204, 10, 206, 11, 304, 12, 400, 13, 404, 14, 500];
-                            if let Some(pos) =
-                                (0..statuses.len()).step_by(2).find(|i| statuses[*i] == idx)
-                            {
-                                got.push((
-                                    b":status".to_vec(),
-                                    statuses[pos + 1].to_string().into_bytes(),
-                                ));
-                                log::debug!("fallback :status {}", statuses[pos + 1]);
-                            }
-                        }
-                    }
-                }
-                if got.is_empty() {
-                    // [relayd-debug] Akamai gh-g answers h2 CONNECT with a 4-byte
-                    // HPACK/QPACK-hybrid block (48 82 68 01). Apple's stacks use
-                    // QPACK dynamic numbering here; treat dyn idx 72 as :status 200
-                    // (the only shape observed for accepted chains) and log the rest.
-                    log::debug!(
-                        "HEADERS fallback(qpack-hybrid): {}",
-                        hex::encode(&f.payload)
-                    );
-
-                }
-                status = got
-                    .iter()
-                    .find(|(k, _)| k == b":status")
-                    .map(|(_, v)| String::from_utf8_lossy(v).to_string())
-                    .unwrap_or_default();
+                status = decode_h2_status(f.payload)?;
                 break;
             }
             TYPE_SETTINGS => {
@@ -470,12 +613,12 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
                     .write_all(&frame_bytes(TYPE_PING, 0x1, 0, &f.payload))
                     .await;
             }
-            TYPE_GOAWAY => bail!("goaway from {}: {:?}", o.host, f.payload),
+            TYPE_GOAWAY => bail!("relay {} sent HTTP/2 GOAWAY before CONNECT completed", o.host),
             _ => {}
         }
     }
-    if !status.starts_with('2') {
-        bail!("relay rejected CONNECT: :status {status}");
+    if !(200..300).contains(&status) {
+        return Err(ConnectRejection { status }.into());
     }
 
     // data plane channels
@@ -772,11 +915,6 @@ where
         )
         .map_err(|e| anyhow!("hpack encode: {e:?}"))?;
     }
-    log::debug!(
-        "hpack block ({}B): {}",
-        hdr_block.len(),
-        hex::encode(&hdr_block)
-    );
     out.extend_from_slice(&frame_bytes(TYPE_HEADERS, 0x4, 1, &hdr_block)); // END_HEADERS
                                                                            // send the connection preface/settings and the HEADERS as separate TLS
                                                                            // records (the Go client writes them as separate Write calls; Akamai's
@@ -800,9 +938,8 @@ where
 
     // read the response HEADERS
     let status;
-    let mut got: Vec<Header> = Vec::new();
     loop {
-        let mut f =
+        let f =
             match tokio::time::timeout(std::time::Duration::from_secs(10), read_frame(&mut tls))
                 .await
             {
@@ -827,50 +964,7 @@ where
                 if f.stream != 1 {
                     continue;
                 }
-                let mut dec = httlib_hpack::Decoder::default();
-                let mut decoded: Vec<(Vec<u8>, Vec<u8>, u8)> = Vec::new();
-                log::debug!("HEADERS raw payload: {}", hex::encode(&f.payload));
-                match dec.decode_exact(&mut f.payload, &mut decoded) {
-                    Ok(n) => log::debug!("decoded {n} headers"),
-                    Err(e) => log::debug!("hpack decode failed: {e:?}"),
-                }
-                log::debug!("decoded list: {} entries", decoded.len());
-                if got.is_empty() {
-                    // minimal fallback: indexed :status (static idx 8 = 200,
-                    // 9 = 204, 10 = 206, 11 = 304, 12 = 400, 13 = 404, 14 = 500)
-                    if let Some(&first) = f.payload.first() {
-                        if first & 0x80 != 0 {
-                            let idx = (first & 0x7f) as usize;
-                            let statuses =
-                                [8, 200, 9, 204, 10, 206, 11, 304, 12, 400, 13, 404, 14, 500];
-                            if let Some(pos) =
-                                (0..statuses.len()).step_by(2).find(|i| statuses[*i] == idx)
-                            {
-                                got.push((
-                                    b":status".to_vec(),
-                                    statuses[pos + 1].to_string().into_bytes(),
-                                ));
-                                log::debug!("fallback :status {}", statuses[pos + 1]);
-                            }
-                        }
-                    }
-                }
-                if got.is_empty() {
-                    // [relayd-debug] Akamai gh-g answers h2 CONNECT with a 4-byte
-                    // HPACK/QPACK-hybrid block (48 82 68 01). Apple's stacks use
-                    // QPACK dynamic numbering here; treat dyn idx 72 as :status 200
-                    // (the only shape observed for accepted chains) and log the rest.
-                    log::debug!(
-                        "HEADERS fallback(qpack-hybrid): {}",
-                        hex::encode(&f.payload)
-                    );
-
-                }
-                status = got
-                    .iter()
-                    .find(|(k, _)| k == b":status")
-                    .map(|(_, v)| String::from_utf8_lossy(v).to_string())
-                    .unwrap_or_default();
+                status = decode_h2_status(f.payload)?;
                 break;
             }
             TYPE_SETTINGS => {
@@ -886,12 +980,12 @@ where
                     .write_all(&frame_bytes(TYPE_PING, 0x1, 0, &f.payload))
                     .await;
             }
-            TYPE_GOAWAY => bail!("goaway from {}: {:?}", o.host, f.payload),
+            TYPE_GOAWAY => bail!("relay {} sent HTTP/2 GOAWAY before CONNECT completed", o.host),
             _ => {}
         }
     }
-    if !status.starts_with('2') {
-        bail!("relay rejected CONNECT: :status {status}");
+    if !(200..300).contains(&status) {
+        return Err(ConnectRejection { status }.into());
     }
 
     // data plane channels
@@ -1171,11 +1265,7 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
         kx_groups: kx,
         ..rustls::crypto::aws_lc_rs::default_provider()
     });
-    let mut tls = if o.rpk {
-        crate::tls::rpk_config(o.tls_pin.clone(), provider.clone())?
-    } else {
-        crate::tls::relay_config(o.tls_pin.clone(), provider.clone())?
-    };
+    let mut tls = endpoint_tls(o.rpk, o.pins(), o.verification, provider)?;
     tls.alpn_protocols = vec![b"h3".to_vec()];
     use quinn_proto::ConnectionIdGenerator as _;
     let mut qcfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
@@ -1283,28 +1373,7 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
     let status = resp.status().as_u16();
     log::debug!("h3 CONNECT status {status} from {}", o.host);
     if !(200..300).contains(&status) {
-        for (k, v) in resp.headers() {
-            log::debug!("  hdr {}: {:?}", k, String::from_utf8_lossy(v.as_bytes()));
-        }
-        // drain the response body for the error page (400s here carry text)
-        let mut msg = Vec::new();
-        for _ in 0..4 {
-            match tokio::time::timeout(std::time::Duration::from_secs(5), stream.recv_data()).await {
-                Ok(Ok(Some(mut chunk))) => {
-                    use bytes::Buf as _;
-                    let n = chunk.remaining();
-                    use bytes::buf::BufMut as _;
-                    let mut tmp = bytes::BytesMut::zeroed(n);
-                    chunk.copy_to_slice(&mut tmp);
-                    msg.extend_from_slice(&tmp);
-                }
-                _ => break,
-            }
-        }
-        if !msg.is_empty() {
-            log::info!("  body: {}", String::from_utf8_lossy(&msg[..msg.len().min(300)]));
-        }
-        bail!("relay rejected CONNECT: :status {status}");
+        return Err(ConnectRejection { status }.into());
     }
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
     let (out_tx, mut out_rx) = mpsc::channel::<ToWriter>(64);
@@ -1378,9 +1447,10 @@ pub async fn dial_chained(o: &Options, origin: &str) -> Result<Tunnel> {
 
     // hop 1: ingress transport. QUIC/h3 by default; TCP/h2 when the pool
     // forces h2 (UDP blocked — NSP does exactly this to Apple ingress).
-    let mut ingress = if o.quic {
-        dial_quic(o, origin).await?
-    } else {
+    let ingress = async {
+        if o.quic {
+            return dial_quic(o, origin).await;
+        }
         // h2 ingress hop: TLS to the ingress edge (RPK), then a CONNECT to
         // the *egress* edge carrying the ingress (Apple PAT) token.
         let tcp = TcpStream::connect(&o.host)
@@ -1395,8 +1465,8 @@ pub async fn dial_chained(o: &Options, origin: &str) -> Result<Tunnel> {
             token_b64: o.token_b64.clone(),
             ..Default::default()
         };
-        h2_dial_over(tls, &mut hop, &egress_host_port).await?
-    };
+        h2_dial_over(tls, &mut hop, &egress_host_port).await
+    }.await.context(Hop::Ingress)?;
 
     // TLS to the egress edge across the ingress pipe — keyed on the
     // EGRESS host, not the ingress: CF's masque edges require the RFC
@@ -1405,40 +1475,31 @@ pub async fn dial_chained(o: &Options, origin: &str) -> Result<Tunnel> {
     // inner leg: the ingress (mask) chose rpk_config for an edge that
     // rejects RPK.)
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let cfg = if egress_host.contains("cloudflare") || egress_host.contains("apple-relay") {
-        crate::tls::rpk_config(None, provider.clone())?
-    } else {
-        crate::tls::relay_config(None, provider.clone())?
-    };
+    let tls_settings = o.egress_tls.clone().unwrap_or_else(|| EgressTls {
+        rpk: egress_host.contains("cloudflare") || egress_host.contains("apple-relay"),
+        pins: Vec::new(),
+        verification: Verification::Legacy,
+    });
+    let cfg = endpoint_tls(tls_settings.rpk, tls_settings.pins, tls_settings.verification, provider)
+        .context("TLS configuration").context(Hop::Egress)?;
     let connector = TlsConnector::from(Arc::new(cfg));
     let name = ServerName::try_from(egress_host.clone())
         .with_context(|| format!("egress sni {egress_host}"))?;
     let tls = connector
         .connect(name, ingress)
         .await
-        .with_context(|| format!("tls over ingress to {egress_host}"))?;
+        .with_context(|| format!("TLS over ingress to {egress_host}"))
+        .context(Hop::Egress)?;
 
     // standard h2 CONNECT to the origin with the exit token
-    // Apple→Apple-native: the apple-relay edge re-uses the Apple PAT as
-    // its credential (the RSABSSA Apple_Relay token answers 403 there).
-    let apple_native = o.connect_target.as_deref()
-        .map(|t| t.contains("apple-relay.apple.com") || t.contains("apple-native-relay.apple.com"))
-        .unwrap_or(false);
+    // The native route can use the Apple ingress credential on both hops.
     let mut inner = Options {
         host: egress_host_port.clone(),
         server_name: Some(egress_host),
-        scheme: if apple_native {
-            o.scheme.clone()
-        } else {
-            o.scheme2.clone().unwrap_or_else(|| "PrivacyToken".into())
-        },
-        token_b64: if apple_native {
-            o.token_b64.clone()
-        } else {
-            o.token2_b64.clone().unwrap_or_default()
-        },
+        scheme: o.scheme2.clone().unwrap_or_else(|| o.scheme.clone()),
+        token_b64: o.token2_b64.clone().unwrap_or_else(|| o.token_b64.clone()),
         geohash: o.geohash.clone(),
         ..Default::default()
     };
-    h2_dial_over(tls, &mut inner, origin).await
+    h2_dial_over(tls, &mut inner, origin).await.context(Hop::Egress)
 }

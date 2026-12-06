@@ -12,31 +12,29 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use sha2::{Digest, Sha256};
 
-/// Server cert verifier for relay edges: accept the pinned SPKI, else TOFU
-/// (log the presented SPKI hash and accept) — identical to the Go client's
-/// `tlsConfigForPin`. RPK servers present their SPKI as the sole "certificate".
+/// Verify relay SPKI pins, with a legacy TOFU mode for bundle-only callers.
+/// RPK servers present their SPKI as the sole "certificate".
 #[derive(Debug)]
 pub struct PinVerifier {
-    pin: Option<Vec<u8>>, // raw SPKI DER expected
+    pins: Vec<Vec<u8>>, // raw SPKI DER allowed for this relay
     provider: Arc<CryptoProvider>,
     want_rpk: bool, // accept/expect the server's RFC 7250 raw public key
+    require_pin: bool,
 }
 
 impl PinVerifier {
     pub fn new(pin: Option<Vec<u8>>, provider: Arc<CryptoProvider>) -> Arc<Self> {
-        Arc::new(Self {
-            pin,
-            provider,
-            want_rpk: false,
-        })
+        Self::with_pins(pin.into_iter().collect(), provider, false, false)
     }
 
     pub fn new_rpk(pin: Option<Vec<u8>>, provider: Arc<CryptoProvider>) -> Arc<Self> {
-        Arc::new(Self {
-            pin,
-            provider,
-            want_rpk: true,
-        })
+        Self::with_pins(pin.into_iter().collect(), provider, true, false)
+    }
+
+    fn with_pins(
+        pins: Vec<Vec<u8>>, provider: Arc<CryptoProvider>, want_rpk: bool, require_pin: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self { pins, provider, want_rpk, require_pin })
     }
 
     /// A bare RPK is `SEQUENCE { AlgorithmIdentifier, BIT STRING }` (two
@@ -116,14 +114,15 @@ impl PinVerifier {
 
     fn check(&self, der: &CertificateDer<'_>) -> Result<(), TlsError> {
         let spki = spki_of(der);
-        if let Some(want) = &self.pin {
-            if spki.as_slice() == want.as_slice() {
-                return Ok(());
-            }
+        if self.pins.contains(&spki) {
+            return Ok(());
+        }
+        if self.require_pin {
+            return Err(TlsError::General("relay TLS SPKI pin mismatch".into()));
         }
         let h: [u8; 8] = Sha256::digest(&spki).as_slice()[..8].try_into().unwrap();
         log::warn!(
-            "tls: TOFU pin-mismatch: {}-byte SPKI sha256 {}",
+            "tls: TOFU without a matching pin: accepting {}-byte SPKI sha256 {}",
             spki.len(),
             hex::encode(h)
         );
@@ -275,13 +274,20 @@ fn x509_spki(cert: &[u8]) -> Option<Vec<u8>> {
     if off + len > p.len() {
         return None;
     }
-    Some(p[off..off + len].to_vec())
+    Some(p[..off + len].to_vec())
 }
 
 /// Client config for a plain-TLS relay edge (SPKI pin + TOFU).
 pub fn relay_config(pin: Option<Vec<u8>>, provider: Arc<CryptoProvider>) -> Result<ClientConfig> {
-    // plain Go-mimicry hello: no RFC 7250 cert-type extensions
-    std::env::set_var("RUSTLS_NO_CERT_TYPE_EXT", "1");
+    relay_config_with_pins(pin.into_iter().collect(), provider, false)
+}
+
+pub(crate) fn relay_config_with_pins(
+    pins: Vec<Vec<u8>>, provider: Arc<CryptoProvider>, require_pin: bool,
+) -> Result<ClientConfig> {
+    // The certificate verifier and empty client resolver select the plain
+    // certificate hello for this connection. Leave other connections' RPK
+    // negotiation alone, including the next ingress dial in a chain.
     // offer ONLY AES-128-GCM first (Go's negotiated choice) — the edge was
     // observed completing tunnels negotiated with AES-128
     let mut prov = (*provider).clone();
@@ -310,7 +316,7 @@ pub fn relay_config(pin: Option<Vec<u8>>, provider: Arc<CryptoProvider>) -> Resu
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(prov))
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
         .dangerous()
-        .with_custom_certificate_verifier(PinVerifier::new(pin, provider))
+        .with_custom_certificate_verifier(PinVerifier::with_pins(pins, provider, false, require_pin))
         .with_no_client_auth();
     let mut cfg = cfg;
     cfg.resumption = rustls::client::Resumption::disabled();
@@ -365,10 +371,16 @@ impl ResolvesClientCert for OfferRpk {
 
 /// Client config that offers the rpk extension and TOFUs the server RPK.
 pub fn rpk_config(pin: Option<Vec<u8>>, provider: Arc<CryptoProvider>) -> Result<ClientConfig> {
+    rpk_config_with_pins(pin.into_iter().collect(), provider, false)
+}
+
+pub(crate) fn rpk_config_with_pins(
+    pins: Vec<Vec<u8>>, provider: Arc<CryptoProvider>, require_pin: bool,
+) -> Result<ClientConfig> {
     let cfg = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(PinVerifier::new_rpk(pin, provider.clone()))
+        .with_custom_certificate_verifier(PinVerifier::with_pins(pins, provider.clone(), true, require_pin))
         .with_client_cert_resolver(Arc::new(OfferRpk));
     let mut cfg = cfg;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"h3".to_vec()];
@@ -398,4 +410,24 @@ fn der_len(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
         return None;
     }
     Some((i, len))
+}
+
+#[cfg(test)]
+#[test]
+fn pinned_mode_accepts_rotation_and_rejects_mismatches() {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = PinVerifier::with_pins(vec![vec![1], vec![2]], provider, true, true);
+    assert!(verifier.check(&CertificateDer::from(vec![2])).is_ok());
+    assert!(verifier.check(&CertificateDer::from(vec![3])).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn x509_pin_includes_the_spki_sequence_wrapper() {
+    // Minimal DER structure for exercising extraction only. This is not a real certificate.
+    let spki = [0x30, 0x03, 0x03, 0x01, 0x00];
+    let mut der = vec![0x30, 0x12, 0x30, 0x10, 0x02, 0x01, 0x01];
+    der.extend([0x30, 0x00, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00]);
+    der.extend(spki);
+    assert_eq!(spki_of(&CertificateDer::from(der)), spki);
 }

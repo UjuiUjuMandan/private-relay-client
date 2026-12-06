@@ -3,13 +3,12 @@
 //! SOCKS5 front-end -> MASQUE CONNECT -> relay edge -> origin. Tokens and the
 //! edge list come from tokens/bundle.json + servers.json (see RESEARCH.md).
 
-use relayd::{config, daemon, goodconfig, masque, socks, tls, tokens};
+use relayd::{conf, config, daemon, masque, recovery, socks, tokens};
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use anyhow::{anyhow, bail, Context, Result};
-use clap::{Parser, Subcommand};
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
 use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Parser)]
@@ -22,54 +21,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// SOCKS5 proxy front-end; every CONNECT becomes one relay tunnel.
-    Socks {
-        /// listen address
-        #[arg(long, default_value = "127.0.0.1:18083")]
-        listen: String,
-        #[arg(long, default_value = "servers.json")]
-        config: String,
-        #[arg(long, default_value = "tokens/bundle.json")]
-        bundle: String,
-        /// relay vendor: Fastly|CloudFlare|Akamai|Apple
-        #[arg(long, default_value = "Fastly")]
-        vendor: String,
-        /// relay entry: apple (two-hop) or fastly|cloudflare|akamai (single-hop)
-        #[arg(long)]
-        entry: Option<String>,
-        /// egress vendor, only with --entry apple
-        #[arg(long)]
-        exit: Option<String>,
-        #[arg(long, default_value = "")]
-        geohash: String,
-        #[arg(long)]
-        h3: bool,
-        #[arg(short, long)]
-        verbose: bool,
-        /// re-read the token bundle every N seconds (0 = off)
-        #[arg(long, default_value_t = 6 * 3600)]
-        refresh: u64,
-    },
+    Socks(SocksArgs),
     /// Open one CONNECT tunnel to origin, TLS-probe it, exit.
-    Test {
-        #[arg(default_value = "example.com:443")]
-        origin: String,
-        #[arg(long, default_value = "servers.json")]
-        config: String,
-        #[arg(long, default_value = "tokens/bundle.json")]
-        bundle: String,
-        #[arg(long, default_value = "Fastly")]
-        vendor: String,
-        #[arg(long)]
-        entry: Option<String>,
-        #[arg(long)]
-        exit: Option<String>,
-        #[arg(long, default_value = "")]
-        geohash: String,
-        #[arg(long)]
-        h3: bool,
-        #[arg(long)]
-        verbose: bool,
-    },
+    Test(TestArgs),
     /// Dump the parsed token bundle.
     Tokens {
         #[arg(long, default_value = "tokens/bundle.json")]
@@ -85,16 +39,12 @@ enum Cmd {
     },
 }
 
-
-#[derive(Debug, Clone)]
-struct Pair {
-    o: masque::Options,
-}
-
 fn title_vendor(v: &str) -> String {
     match v.to_ascii_lowercase().as_str() {
         "fastly" => "Fastly".into(),
         "cloudflare" => "CloudFlare".into(),
+        "cloudflare_cp2" => "CloudFlare_cp2".into(),
+        "cloudflare_cp10" => "CloudFlare_cp10".into(),
         "akamai" => "Akamai".into(),
         "apple" => "Apple".into(),
         other => other.into(),
@@ -116,20 +66,8 @@ fn auto_exit(bun: &tokens::Bundle) -> String {
     best.0
 }
 
-fn scheme_for(b: &tokens::Blob) -> &'static str {
-    // PAT blobs (0x00 0x02-led) use PrivateToken; RSABSSA (0x01-led) use
-    // PrivacyToken.
-    if b.lead == 0x00 {
-        "PrivateToken"
-    } else {
-        "PrivacyToken"
-    }
-}
-
-/// Keychain store that holds the tokens a vendor role needs. The bundle has
-/// no plain "Fastly" store: the Fastly exit tokens are PAT blobs under
-/// `Fastly_OHTTP_Relay` (0x00-lead, PrivateToken) — using any other store
-/// yields 401/403 or a silent token-less fallback.
+/// Default store per vendor. Fastly also accepts the plain Fastly store on
+/// verified TLS connections, selectable with --keychain-account.
 fn store_for(vendor: &str) -> String {
     if vendor.eq_ignore_ascii_case("fastly") {
         "Fastly_OHTTP_Relay".to_string()
@@ -139,7 +77,7 @@ fn store_for(vendor: &str) -> String {
 }
 
 fn build_pool(
-    servers: &mut Vec<config::Server>,
+    servers: &[config::Server],
     bun: &tokens::Bundle,
     entry: &str,
     exit: Option<String>,
@@ -177,7 +115,7 @@ fn build_pool(
 }
 
 fn build_pool_inner(
-    servers: &mut Vec<config::Server>,
+    servers: &[config::Server],
     bun: &tokens::Bundle,
     entry: &str,
     exit: Option<String>,
@@ -186,8 +124,6 @@ fn build_pool_inner(
 ) -> Result<Vec<masque::Options>> {
     let blobs = bun.all();
     let entry = entry.to_string();
-    let mut out = Vec::new();
-
     if entry.eq_ignore_ascii_case("apple") {
         let exit = exit.map(|e| e.to_ascii_lowercase()).unwrap_or_else(|| {
             let e = auto_exit(bun);
@@ -208,37 +144,20 @@ fn build_pool_inner(
             let e = tokens::best_for(&blobs, &store_for(&title_vendor(&exit)))?;
             (title_vendor(&exit), e)
         };
-        let edges = config::by_vendor(servers, "Apple");
-        if edges.is_empty() {
-            bail!("no Apple ingress entries in config");
-        }
-        for srv in edges {
-            let host = config::host_port(srv)?;
-            out.push(masque::Options {
-                host,
-                scheme: scheme_for(apple).to_string(),
-                token_b64: apple.b64.clone(),
-                scheme2: Some(scheme_for(ex).to_string()),
-                token2_b64: Some(ex.b64.clone()),
-                geohash: (!geohash.is_empty()).then(|| geohash.to_string()),
-                // Apple ingress h3 is RPK; h2 (TCP, UDP-block fallback — NSP
-                // proven Dec 5) uses the same host. --h3 selects transport.
-                rpk: true,
-                tls_pin: config::pin_spki(srv).ok().flatten(),
-                quic: h3,
-                connect_udp: exit == "apple", // §25 masque shape: :path = /.well-known/masque/udp/<apple-relay>/443/
-                // §25: CONNECT-UDP — egress edge+port live in :path.
-                connect_target: Some(exit_edge_host(servers, &exit_vendor)),
-                ..Default::default()
-            });
+        let mut out = masque::chained_edges(servers, &exit_vendor, exit == "apple", geohash, h3)?;
+        for edge in &mut out {
+            edge.scheme = apple.scheme().to_string();
+            edge.token_b64.clone_from(&apple.b64);
+            edge.scheme2 = Some(ex.scheme().to_string());
+            edge.token2_b64 = Some(ex.b64.clone());
         }
         log::info!(
             "pool: {} Apple ingress edge(s), exit={exit}; PAT keyID {} ({}), exit keyID {} ({})",
             out.len(),
             hex::encode(&apple.key_id[..4]),
-            scheme_for(apple),
+            apple.scheme(),
             hex::encode(&ex.key_id[..4]),
-            scheme_for(ex)
+            ex.scheme()
         );
         return Ok(out);
     }
@@ -251,96 +170,34 @@ fn build_pool_inner(
         }
     }
     let vendor = title_vendor(&entry);
-    let edges = config::by_vendor(servers, &vendor);
-    if edges.is_empty() {
-        let names: BTreeSet<String> = servers.iter().filter_map(|s| s.vendor.clone()).collect();
-        bail!("vendor {vendor:?} not in config (available: {})", {
-            let v: Vec<String> = names.into_iter().collect();
-            v.join(", ")
-        });
-    }
+    let mut out = masque::single_hop_edges(servers, &vendor, geohash, h3)?;
     let blob = tokens::best_for(&blobs, &store_for(&vendor))?;
-    for srv in edges {
-        let host = config::host_port(srv)?;
-        out.push(masque::Options {
-            host,
-            scheme: scheme_for(blob).to_string(),
-            token_b64: blob.b64.clone(),
-            geohash: (!geohash.is_empty()).then(|| geohash.to_string()),
-            // Cloudflare cp* edges only complete RFC 7250 RPK handshakes
-            rpk: vendor.eq_ignore_ascii_case("CloudFlare"),
-            tls_pin: config::pin_spki(srv).ok().flatten(),
-            quic: h3,
-            ..Default::default()
-        });
+    for edge in &mut out {
+        edge.scheme = blob.scheme().to_string();
+        edge.token_b64.clone_from(&blob.b64);
     }
     log::info!(
         "pool: {} edge(s) for vendor {vendor}; token keyID {} ({})",
         out.len(),
         hex::encode(&blob.key_id[..4]),
-        scheme_for(blob)
+        blob.scheme()
     );
     Ok(out)
-}
-
-/// host:port of the exit vendor's first edge (for chained CONNECTs).
-fn exit_edge_host(servers: &[config::Server], exit: &str) -> String {
-    config::by_vendor(servers, &title_vendor(exit))
-        .first()
-        .and_then(|s| config::host_port(s).ok())
-        .unwrap_or_else(|| "us-pst.exp.fastly-masque.net:2495".to_string())
 }
 
 fn load(bundle_path: &str) -> Result<tokens::Bundle> {
     tokens::Bundle::load(bundle_path).context("bundle")
 }
 
-async fn run_test(args: TestArgs) -> Result<()> {
-    let mut servers = config::load(&args.config)?;
-    // geohash: --geohash flag wins; else the config.toml single source
-    let geohash = if args.geohash.is_empty() {
-        relayd::conf::Daemon::load("config.toml").map(|c| c.geohash).unwrap_or_default()
-    } else {
-        args.geohash.clone()
-    };
-    let bun = load(&args.bundle)?;
-    let entry = args
-        .entry
-        .clone()
-        .unwrap_or_else(|| title_vendor(&args.vendor));
-    let pool = build_pool(
-        &mut servers,
-        &bun,
-        &entry,
-        args.exit.clone(),
-        &geohash,
-        args.h3,
-    )?;
-    let mut last = None;
-    let mut tunnel = None;
-    for o in &pool {
-        let r = if o.connect_target.is_some() {
-            // chained: h3 CONNECT to the exit edge over the ingress, then the
-            // egress h2 CONNECT to the origin rides inside (TLS to the egress
-            // host first — its cert validates, §18/§19).
-            masque::dial_chained(o, &args.origin).await
-        } else {
-            masque::dial(o, &args.origin).await
-        };
-        match r {
-            Ok(t) => {
-                tunnel = Some(t);
-                break;
-            }
-            Err(e) => {
-                if args.verbose {
-                    log::info!("dial {} failed: {e}", o.host);
-                }
-                last = Some(e);
-            }
-        }
+async fn run_test(mut args: TestArgs) -> Result<()> {
+    // The explicit location wins over the daemon's configured location.
+    if args.route.geohash.is_empty() {
+        args.route.geohash = conf::Daemon::load("config.toml")
+            .map(|config| config.geohash)
+            .unwrap_or_default();
     }
-    let mut tunnel = tunnel.ok_or_else(|| last.unwrap_or_else(|| anyhow!("empty relay pool")))?;
+    let mut pool = args.route.build().await?;
+    let mut tunnel = pool.dial(&args.origin, args.verbose).await?;
     log::info!("tunnel to {} established", args.origin);
     if args.origin.ends_with(":443") {
         let head = masque::probe_inner_tls(&mut tunnel, &args.origin).await?;
@@ -364,81 +221,238 @@ async fn run_test(args: TestArgs) -> Result<()> {
     Ok(())
 }
 
+#[derive(Args)]
 struct TestArgs {
+    #[arg(default_value = "example.com:443")]
     origin: String,
-    config: String,
-    bundle: String,
-    vendor: String,
-    entry: Option<String>,
-    exit: Option<String>,
-    geohash: String,
-    h3: bool,
+    #[command(flatten)]
+    route: RouteArgs,
+    #[arg(long)]
     verbose: bool,
 }
 
+#[derive(Args)]
+struct RouteArgs {
+    /// Relay server configuration
+    #[arg(long, default_value = "servers.json")]
+    config: String,
+    /// Bundle path (defaults to tokens/keychain-bundle.json in Keychain mode)
+    #[arg(long)]
+    bundle: Option<String>,
+    /// Relay vendor for a direct route
+    #[arg(long, default_value = "Fastly")]
+    vendor: String,
+    /// Relay entry (Apple for two-hop, CDN vendor for single-hop)
+    #[arg(long)]
+    entry: Option<String>,
+    /// Two-hop egress vendor (Cloudflare by default in Keychain mode)
+    #[arg(long)]
+    exit: Option<String>,
+    #[arg(long, default_value = "")]
+    geohash: String,
+    /// Use HTTP/3 to the first relay
+    #[arg(long)]
+    h3: bool,
+    #[command(flatten)]
+    keychain: conf::Keychain,
+}
+
+fn configured_vendor(servers: &[config::Server], name: &str) -> String {
+    config::by_vendor(servers, name)
+        .first()
+        .and_then(|row| row.vendor.clone())
+        .unwrap_or_else(|| title_vendor(name))
+}
+
+impl RouteArgs {
+    fn bundle_path(&self) -> &str {
+        self.bundle.as_deref().unwrap_or(if self.keychain.enabled {
+            "tokens/keychain-bundle.json"
+        } else {
+            "tokens/bundle.json"
+        })
+    }
+
+    fn legacy_pool(&self) -> Result<Vec<masque::Options>> {
+        let servers = config::load(&self.config)?;
+        let bundle = load(self.bundle_path())?;
+        let entry = self.entry.as_deref().unwrap_or(&self.vendor);
+        build_pool(
+            &servers,
+            &bundle,
+            entry,
+            self.exit.clone(),
+            &self.geohash,
+            self.h3,
+        )
+    }
+
+    async fn build(&self) -> Result<socks::Pool> {
+        if !self.keychain.enabled {
+            return Ok(socks::Pool::Bundle(self.legacy_pool()?));
+        }
+        if !cfg!(target_os = "macos") {
+            bail!("Keychain recovery requires macOS");
+        }
+
+        let servers = config::load(&self.config)?;
+        let vendor = configured_vendor(&servers, self.entry.as_deref().unwrap_or(&self.vendor));
+        let (exit, account, egress_account) = if vendor.eq_ignore_ascii_case("Apple") {
+            let requested = self.exit.as_deref().unwrap_or("CloudFlare");
+            let exit = configured_vendor(
+                &servers,
+                if requested.eq_ignore_ascii_case("Apple") {
+                    "Apple_Relay"
+                } else {
+                    requested
+                },
+            );
+            let account = self
+                .keychain
+                .ingress_account
+                .clone()
+                .unwrap_or_else(|| "Apple".into());
+            let egress_account = self.keychain.account.clone().unwrap_or_else(|| {
+                if exit.eq_ignore_ascii_case("Apple_Relay")
+                    || exit.eq_ignore_ascii_case("Apple_Native_Relay")
+                {
+                    account.clone()
+                } else {
+                    store_for(&exit)
+                }
+            });
+            (Some(exit), account, Some(egress_account))
+        } else {
+            if self
+                .exit
+                .as_ref()
+                .is_some_and(|exit| !exit.eq_ignore_ascii_case(&vendor))
+            {
+                bail!("a separate egress requires --entry apple");
+            }
+            if self.keychain.ingress_account.is_some() {
+                bail!("--keychain-ingress-account requires --entry apple");
+            }
+            let account = self
+                .keychain
+                .account
+                .clone()
+                .unwrap_or_else(|| store_for(&vendor));
+            (None, account, None)
+        };
+
+        Ok(socks::Pool::Keychain(
+            recovery::KeychainPool::new(recovery::Settings {
+                config: self.config.clone(),
+                bundle: self.bundle_path().to_string(),
+                exporter: self
+                    .keychain
+                    .exporter
+                    .clone()
+                    .unwrap_or_else(|| "tools/keychain_export.py".into()),
+                account,
+                egress_account,
+                vendor,
+                exit,
+                geohash: self.geohash.clone(),
+                h3: self.h3,
+                allow_ui: self.keychain.allow_ui,
+            })
+            .await?,
+        ))
+    }
+}
+
 async fn run_socks(args: SocksArgs) -> Result<()> {
-    let mut servers = config::load(&args.config)?;
-    let bun = load(&args.bundle)?;
-    let entry = args
-        .entry
-        .clone()
-        .unwrap_or_else(|| title_vendor(&args.vendor));
-    let pool = build_pool(
-        &mut servers,
-        &bun,
-        &entry,
-        args.exit.clone(),
-        &args.geohash,
-        args.h3,
-    )?;
+    if args.keychain_export_interval.is_some() && !args.route.keychain.enabled {
+        bail!("scheduled Keychain exports require Keychain mode");
+    }
+    let pool = args.route.build().await?;
+    let scheduled_export = match (&pool, args.keychain_export_interval) {
+        (socks::Pool::Keychain(pool), Some(seconds)) if seconds > 0 => {
+            let period = std::time::Duration::from_secs(seconds);
+            let first = tokio::time::Instant::now()
+                .checked_add(period)
+                .context("Keychain export interval is too large")?;
+            Some((pool.exporter(), first, period))
+        }
+        _ => None,
+    };
+    let listener = TcpListener::bind(&args.listen).await?;
     let handler = socks::Handler {
         verbose: args.verbose,
         pool: Arc::new(AsyncMutex::new(pool)),
     };
-    if args.refresh > 0 {
-        let bundle_path = args.bundle.clone();
+    if let Some((exporter, first, period)) = scheduled_export {
         let pool = handler.pool.clone();
-        let entry = entry.clone();
-        let exit = args.exit.clone();
-        let geohash = args.geohash.clone();
-        let h3 = args.h3;
+        log::info!(
+            "scheduled Keychain export every {} seconds",
+            period.as_secs()
+        );
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval_at(first, period);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                match exporter.scheduled().await {
+                    Ok(true) => {
+                        if let socks::Pool::Keychain(pool) = &mut *pool.lock().await {
+                            match pool.reload_tokens() {
+                                Ok(()) => log::info!("scheduled Keychain bundle loaded"),
+                                Err(e) => {
+                                    log::warn!("scheduled Keychain bundle reload failed: {e:#}")
+                                }
+                            }
+                        }
+                    }
+                    Ok(false) => log::debug!(
+                        "scheduled Keychain export skipped while another export was active"
+                    ),
+                    Err(e) => log::warn!("scheduled Keychain export failed: {e:#}"),
+                }
+            }
+        });
+    }
+    if args.refresh > 0 {
+        let route = args.route;
+        let pool = handler.pool.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(args.refresh));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                match (|| -> Result<Vec<masque::Options>> {
-                    let mut servers = config::load("servers.json")?;
-                    let bun = load(&bundle_path)?;
-                    build_pool(&mut servers, &bun, &entry, exit.clone(), &geohash, h3)
-                })() {
-                    Ok(p) => {
-                        let mut g = pool.lock().await;
-                        *g = p;
-                        log::info!("pool refreshed");
-                    }
+                let mut pool = pool.lock().await;
+                let refreshed = match &mut *pool {
+                    socks::Pool::Keychain(pool) => pool.reload(),
+                    socks::Pool::Bundle(edges) => route.legacy_pool().map(|new| *edges = new),
+                };
+                match refreshed {
+                    Ok(()) => log::info!("pool refreshed"),
                     Err(e) => log::warn!("pool refresh failed: {e}"),
                 }
             }
         });
     }
-    let listener = TcpListener::bind(&args.listen).await?;
     log::info!("socks5 listening on {}", args.listen);
     socks::serve_tcp(listener, handler).await;
     Ok(())
 }
 
+#[derive(Args)]
 struct SocksArgs {
+    /// Listen address
+    #[arg(long, default_value = "127.0.0.1:18083")]
     listen: String,
-    config: String,
-    bundle: String,
-    vendor: String,
-    entry: Option<String>,
-    exit: Option<String>,
-    geohash: String,
-    h3: bool,
+    #[command(flatten)]
+    route: RouteArgs,
+    #[arg(short, long)]
     verbose: bool,
+    /// Re-read the bundle file every N seconds (0 = off)
+    #[arg(long, default_value_t = 6 * 3600)]
     refresh: u64,
+    /// Re-export and load the Keychain cache every N seconds (0 = off)
+    #[arg(long, requires = "keychain")]
+    keychain_export_interval: Option<u64>,
 }
 
 use tokio::net::TcpListener;
@@ -449,34 +463,45 @@ struct DaemonArgs {
 }
 
 async fn run_daemon(a: DaemonArgs) -> Result<()> {
-    let c = relayd::conf::Daemon::load(&a.conf)?;
+    let c = conf::Daemon::load(&a.conf)?;
+    if c.keychain_export_interval.is_some() && !c.keychain.enabled {
+        bail!("keychain_export_interval requires [keychain] enabled = true");
+    }
     log::info!("config: {} ([policy].mode = {:?})", a.conf, c.policy.mode);
-    // policy loop on a blocking thread (file poll + launchctl calls)
-    let dargs = daemon::Args {
-        conf_file: a.conf.clone(),
-        socks_listen: c.listen.clone(),
-        gc_proxy: c.goodconfig.proxy.clone(),
-        interval: std::time::Duration::from_secs(c.interval),
-        uid: c.uid,
-        geohash: c.geohash.clone(),
-    };
-    std::thread::spawn(move || {
-        if let Err(e) = daemon::run(dargs) {
-            log::error!("daemon loop exited: {e}");
-        }
-    });
-    // socks front-end in front (this returns on shutdown)
+    // Standalone Keychain mode can run under launchd without taking over
+    // networkserviceproxy. Explicit legacy policy modes preserve their behavior.
+    if c.policy.mode == "unmanaged" || (c.policy.mode.is_empty() && c.keychain.enabled) {
+        log::info!("daemon: native relay policy is unmanaged");
+    } else {
+        let dargs = daemon::Args {
+            conf_file: a.conf,
+            socks_listen: c.listen.clone(),
+            gc_proxy: c.goodconfig.proxy.clone(),
+            interval: std::time::Duration::from_secs(c.interval),
+            uid: c.uid,
+            geohash: c.geohash.clone(),
+        };
+        std::thread::spawn(move || {
+            if let Err(e) = daemon::run(dargs) {
+                log::error!("daemon loop exited: {e:#}");
+            }
+        });
+    }
     run_socks(SocksArgs {
         listen: c.listen,
-        config: c.config,
-        bundle: c.bundle,
-        vendor: c.vendor,
-        entry: None,
-        exit: None,
-        geohash: c.geohash,
-        h3: c.h3,
+        route: RouteArgs {
+            config: c.config,
+            bundle: c.bundle,
+            vendor: c.vendor,
+            entry: c.entry,
+            exit: c.exit,
+            geohash: c.geohash,
+            h3: c.h3,
+            keychain: c.keychain,
+        },
         verbose: a.verbose,
         refresh: c.refresh,
+        keychain_export_interval: c.keychain_export_interval,
     })
     .await
 }
@@ -486,59 +511,9 @@ async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Test {
-            origin,
-            config,
-            bundle,
-            vendor,
-            entry,
-            exit,
-            geohash,
-            h3,
-            verbose,
-        } => {
-            run_test(TestArgs {
-                origin,
-                config,
-                bundle,
-                vendor,
-                entry,
-                exit,
-                geohash,
-                h3,
-                verbose,
-            })
-            .await
-        }
-        Cmd::Socks {
-            listen,
-            config,
-            bundle,
-            vendor,
-            entry,
-            exit,
-            geohash,
-            h3,
-            verbose,
-            refresh,
-        } => {
-            run_socks(SocksArgs {
-                listen,
-                config,
-                bundle,
-                vendor,
-                entry,
-                exit,
-                geohash,
-                h3,
-                verbose,
-                refresh,
-            })
-            .await
-        }
-        Cmd::Daemon { conf, verbose } => {
-            run_daemon(DaemonArgs { conf, verbose }).await
-        }
+        Cmd::Test(args) => run_test(args).await,
+        Cmd::Socks(args) => run_socks(args).await,
+        Cmd::Daemon { conf, verbose } => run_daemon(DaemonArgs { conf, verbose }).await,
         Cmd::Tokens { bundle } => {
             let b = tokens::Bundle::load(&bundle)?;
             let blobs = b.all();
