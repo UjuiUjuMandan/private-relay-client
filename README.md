@@ -39,7 +39,7 @@ apps → SOCKS5 (18083) → CONNECT (PrivateToken/PrivacyToken) → relay edge �
 | RFC 7250 raw-public-key TLS pinning (h3 + vendored-rustls mimicry) | ✅ verified live |
 | **CONNECT wire format** (h2/h3 + token header + `sec-ch-geohash`) | ✅ captured verbatim from Apple's own client |
 | **End-to-end tunnel** (CONNECT → real TLS 1.3 → HTTP through relay) | ✅ proven daily (Fastly/Cloudflare/Akamai edges) |
-| Token bundle export from Mac (companion) | ✅ `tools/hooks/token_xpc.py` (xpc_data_create hook) → `tokens/bundle.json` |
+| Token bundle export from Mac (companion) | ✅ `tools/keychain_export.py` (standard Keychain access) or `tools/hooks/token_xpc.py` (live capture) |
 | **Rust client: SOCKS5 + MASQUE** | ✅ working (`relayd`) |
 | Single-launchd daemon (`relayd daemon`) | ✅ SOCKS5 + policy watcher + periodic goodconfig install |
 | Known-good config installer (pure Rust: fetch → ECDSA verify → bplist build → `defaults` import) | ✅ `src/goodconfig.rs` + `src/payload.rs` |
@@ -108,10 +108,10 @@ them; the relayd client spends them anywhere. While NSP runs with `policy.dylib`
 injected, every activation re-dumps the token stores to the unified log, and the
 daemon hot-swaps them into its relay pool.
 
-## Requirements: SIP + AMFI must be disabled
+## Requirements for macOS hooks and system integration
 
-The system-side half of this project (everything that touches
-`networkserviceproxy`) requires **SIP disabled and AMFI boot-arg
+The hooks and system integration that modify `networkserviceproxy` require
+**SIP disabled and AMFI boot-arg
 disabled** (`csrutil disable` + `sudo nvram boot-args="amfi_get_out_of_my_way=0x1"`
 in recoveryOS):
 
@@ -142,6 +142,77 @@ no-ops while the client keeps working.
 
 ## Build & run
 
+### Export cached tokens with SIP and AMFI enabled
+
+Run the exporter from this checkout on the subscribed Mac with Python 3.10+.
+It uses `SecItemCopyMatching` for the specified Private Relay cache accounts.
+`--allow-ui` permits the normal macOS Keychain authorization dialog.
+
+```sh
+cargo build
+python3 tools/keychain_export.py --list-accounts
+python3 tools/keychain_export.py --account CloudFlare --allow-ui
+./target/debug/relayd tokens --bundle tokens/keychain-bundle.json
+```
+
+Supply a current relay server config. Rerun the helper after updating from a
+version that exported a single TLS key per relay. The existing
+`python3 tools/fetch_config.py --out config` helper requires Python's
+`cryptography` package and writes `config/servers.json`.
+
+```sh
+./target/debug/relayd socks --config config/servers.json \
+  --keychain --keychain-allow-ui --vendor CloudFlare \
+  --keychain-export-interval 300 \
+  --listen 127.0.0.1:18083
+curl -x socks5h://127.0.0.1:18083 https://example.com/
+```
+
+`--keychain` enables recovery for direct and two-hop routes in both `socks`
+and `test`. It creates `tokens/keychain-bundle.json` at startup if needed.
+Select a chain with `--entry apple --exit cloudflare` or `--entry apple --exit fastly`.
+`--h3` selects HTTP/3 to the first relay. Cloudflare and Apple raw-public-key
+endpoints use pins, and the Fastly MASQUE endpoints use certificate and hostname
+verification.
+
+After a relay CONNECT `401`, `relayd` retires the rejected token and tries
+another from that hop's account. If it runs out, it re-exports that account
+and retries, preserving the other hop's store. Recovery is limited to four
+token attempts per request and one on-demand export per minute per account.
+Destination HTTP errors, other CONNECT statuses, and transport failures leave
+tokens alone. The running proxy remembers rejected tokens across bundle reloads.
+
+Use `--keychain-account NAME` to select the direct or egress cache account,
+and `--keychain-ingress-account NAME` to override the `Apple` ingress account.
+Omit `--keychain-allow-ui` for unattended operation after normal Keychain access
+has been authorized. Use `--keychain-exporter PATH` when running outside this
+checkout. Bundle-only mode still accepts `--bundle` for standalone exports.
+The exporter can copy multiple stores with repeatable `--account` and `--merge`
+updates individual accounts while preserving the other stores on disk.
+
+The exporter atomically replaces an owner-only bundle and records each batch's
+expiration. It excludes batches with at most 60 seconds remaining by default.
+macOS also uses the cached tokens, so the relay can reject an unexpired entry.
+
+In one live run, Safari traffic through native Private Relay preceded an Apple
+token low-water event. macOS cached 31 new Apple tokens, and the next scheduled
+export picked them up. An idle Safari window has no demonstrated refill benefit.
+If the cache is empty or stale, browse in Safari with Private Relay active before
+retrying.
+
+`--keychain-export-interval 300` copies and loads the cache every five minutes,
+including while the proxy has usable tokens. On a two-hop route it reads both
+accounts. The timer is off by default and with `0`. A failed scheduled export
+leaves the active bundle usable. Use `socks --refresh SECONDS` to set the
+separate periodic file reload interval (six hours by default).
+
+Default logs report the route and TLS verification, Keychain account names,
+export reasons and errors, usable token counts and expiration, and the hop
+responsible for a `401`. Use `-v` on `socks` or `daemon` for each edge's dial
+failure. CONNECT authorization values are omitted from debug logs.
+
+### Capture live tokens with the macOS hooks
+
 ```sh
 cargo build --release           # binary: target/release/relayd
 
@@ -162,6 +233,23 @@ If the requested vendor has no tokens in the bundle, relayd falls back to the CD
 vendor with the most tokens (logged).
 
 ## Daemon mode (the launchd job)
+
+The daemon accepts the same Keychain recovery and route settings in TOML.
+Use `unmanaged` to run the proxy alongside the native Private Relay agent.
+
+```toml
+config = "config/servers.json"
+entry = "apple"
+exit = "cloudflare"
+keychain_export_interval = 300
+
+[keychain]
+enabled = true
+allow_ui = true
+
+[policy]
+mode = "unmanaged"
+```
 
 ```sh
 cp config.toml.example config.toml   # then edit paths/mode

@@ -7,6 +7,10 @@ config  = "servers.json"          # Apple's signed edge list
 bundle  = "tokens/bundle.json"    # blind-signed relay tokens
 vendor  = "CloudFlare"            # CDN vendor for the pool
 geohash = "wx4f"
+# Set entry and exit for a two-hop route.
+# entry = "apple"
+# exit = "cloudflare"
+# keychain_export_interval = 300
 
 interval = 1800  # goodconfig install period, seconds
 refresh  = 21600  # token bundle refresh, seconds (0 = off)
@@ -16,8 +20,14 @@ refresh  = 21600  # token bundle refresh, seconds (0 = off)
 #   true  = h3/QUIC — Cloudflare single-hop + Apple→Fastly/CF chains
 h3 = false
 
+# [keychain]
+# enabled = true
+# allow_ui = true
+# account = "CloudFlare"          # direct or egress account override
+# ingress_account = "Apple"      # optional two-hop ingress override
+
 [policy]
-mode  = "direct"   # off | direct | proxy | pin
+mode  = "direct"   # unmanaged | off | direct | proxy | pin
 dylib = "tools/policy/policy.dylib"
 
 # Route for the goodconfig config download (optional).
@@ -29,6 +39,7 @@ dylib = "tools/policy/policy.dylib"
 # ---------------------------------------------------------------------------
 # [policy].mode semantics (all verified live Dec 5 2026):
 #
+#   unmanaged  serve SOCKS5 alongside the stock macOS Private Relay agent
 #   off     no config install; divert never (tier force 1);
 #           Settings toggle always OFF; NSP's own refetch fails
 #   direct  config fetched DIRECTLY (no proxy route) — the fetch source
