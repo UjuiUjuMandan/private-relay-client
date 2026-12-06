@@ -218,6 +218,51 @@ export reasons and errors, usable token counts and expiration, and the hop
 responsible for a `401`. Use `-v` on `socks` or `daemon` for each edge's dial
 failure. CONNECT authorization values are omitted from debug logs.
 
+### macOS 26.2+: fresh relay tokens land in the iCloud keychain
+
+**Issue.** Starting in macOS 26.2, Apple's mitigation for *Serpent* (the Apple-Intelligence
+token-theft attack, [arXiv:2604.15637](https://arxiv.org/abs/2604.15637)) makes
+`networkserviceproxy` write **newly created** tokens into the data-protection
+(iCloud) keychain under an Apple access group, instead of the login keychain:
+`apple` for relay `com.apple.NetworkServiceProxy.ProxyToken` entries,
+`com.apple.networkserviceproxy` for `PrivateAccessTokens.LongLivedTokens` /
+`.OneTimeTokens` / `.Tokens`. Those entries report
+**"Access for this item cannot be edited"** and are unreachable via
+`security`/`SecItemCopyMatching` without the matching `keychain-access-groups`
+entitlement (`apple`), which AMFI only grants to Apple-signed binaries, so
+`tools/keychain_export.py` returns nothing for them. Alternatively, relaxing AMFI
+(the `amfi_get_out_of_my_way=0x1` boot-arg plus SIP off) lets a locally signed
+helper claim `apple` and modify the iCloud item directly, at the cost of
+defeating the point of the no-SIP keychain export. Providers with **no
+pre-existing login row** (e.g. `Akamai`) land here; providers whose rows
+predate 26.2 (CloudFlare, Fastly, Apple) are still updated in place and stay
+exportable.
+
+**Fix.** Kill the daemon first (otherwise it re-provisions the iCloud copy the
+moment you delete it), then delete the iCloud entry, pre-seed a permissive login
+entry, and let the daemon rewrite it there:
+
+1. Disable **Private Relay** (System Settings → Apple Account → iCloud → Private Relay).
+2. Stop the daemon (do this before deleting anything):
+   ```sh
+   killall networkserviceproxy   # repeat until it stays down
+   ```
+3. Delete the iCloud copy in **Keychain Access** (iCloud → select "Akamai" → Delete).
+4. Pre-seed a permissive login entry:
+   ```sh
+   security add-generic-password -a "Akamai" -s "com.apple.NetworkServiceProxy.ProxyToken" -w placeholder -A
+   ```
+5. Re-enable Private Relay and open a page in Safari. Browsing with Private Relay
+   active is what actually triggers the token refresh in the keychain, then verify:
+   ```sh
+   security find-generic-password -a "Akamai" -s "com.apple.NetworkServiceProxy.ProxyToken" -w   # → bplist token
+   ```
+
+Verified on macOS 26.3: `Akamai` moved from the iCloud store (16 KB, gated) into
+the login keychain (re-issued 21.6 KB, readable, same `NSKeyedArchive` shape
+(`pairedTokenAccount` / `saltsArray` / `tokenArray` / `tokenExpirationDate`) as
+the other providers), and remains readable after NSP rewrites it.
+
 ### Capture live tokens with the macOS hooks
 
 ```sh
