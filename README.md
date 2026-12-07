@@ -117,7 +117,12 @@ daemon hot-swaps them into its relay pool.
 
 ## Requirements for macOS hooks and system integration
 
-The hooks and system integration that modify `networkserviceproxy` require
+**Scope: the `proxy`/`pin`/`direct`/`off` modes only.** The
+`unmanaged` mode (SOCKS proxy + Keychain token acquisition) runs with
+**SIP and AMFI fully intact** — it never touches
+`networkserviceproxy`.
+
+The modes that modify `networkserviceproxy` require
 **SIP disabled and AMFI boot-arg
 disabled** (`csrutil disable` + `sudo nvram boot-args="amfi_get_out_of_my_way=0x1"`
 in recoveryOS):
@@ -350,6 +355,7 @@ import → enable → fresh spawn).
 | `direct` | config fetched **directly** (no proxy route) — the fetch source IP decides the region (CN source → CN-CST config, 0 tier-2 policies → native **Not Supported**); toggle left as is; NSP's own refetch **works** |
 | `proxy` | config fetched **through a proxy** route (supported-region source → e.g. US-PST config → **Active**); toggle left as is; NSP's own refetch **fails** (keeps the installed config) |
 | `pin` | same install as `proxy`; the divert is **pinned** (remove* paths stubbed) and the Settings toggle **cannot turn it off** (Disabled-report stubbed) |
+| `unmanaged` | **NSP is never touched** — no `POLICY` env, no restarts, no config installs, no ensure loop. The SOCKS proxy runs alongside the *native* Private Relay agent (or standalone), pulling tokens straight from the macOS **Keychain** (`[keychain] enabled` — see the Keychain section below). Works with SIP/AMFI **intact**; no goodconfig install |
 
 The `direct` → `proxy` pair is the **region-lock bypass**: flip from
 `direct` (Not Supported) to `proxy` and NSP goes Active with the
@@ -429,11 +435,14 @@ RESEARCH.md             full protocol notes
 
 ## Notes & limits
 
-- **SIP + AMFI must be disabled on the Mac** for the system-side half
+- **SIP + AMFI must be disabled on the Mac** for the system-side modes
   (dylib injection into the platform-binary `networkserviceproxy`,
   ad-hoc-signed code in an Apple-signed process, unprivileged
-  `defaults` writes into NSP's prefs domain). See
-  [Requirements](#requirements-sip--amfi-must-be-disabled). The SOCKS5
+  `defaults` writes into NSP's prefs domain). The **`unmanaged` mode**
+  (SOCKS + Keychain tokens) does **not** need this — it runs with
+  SIP/AMFI intact. See
+  [Requirements](#requirements-for-macos-hooks-and-system-integration).
+  The SOCKS5 client itself runs anywhere.
   client itself runs anywhere.
 - Tokens rotate ~daily; re-export from the Mac when `relayd tokens` shows stale expiry.
 - Geolocation follows the token's issuing region + optional `--geohash` hint.
