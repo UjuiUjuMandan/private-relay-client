@@ -1,6 +1,8 @@
 //! config.toml — the daemon's single config file. Replaces CLI-flag
 //! piles and the legacy tools/policy/mode mirror (removed).
 
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
@@ -20,10 +22,18 @@ pub struct Daemon {
     pub listen: String,
     #[serde(default = "default_config")]
     pub config: String,
-    #[serde(default = "default_bundle")]
-    pub bundle: String,
+    #[serde(default)]
+    pub bundle: Option<String>,
     #[serde(default = "default_vendor")]
     pub vendor: String,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub exit: Option<String>,
+    #[serde(default)]
+    pub keychain: Keychain,
+    #[serde(default)]
+    pub keychain_export_interval: Option<u64>,
     #[serde(default)]
     pub geohash: String,
     /// goodconfig install period, seconds
@@ -51,6 +61,26 @@ pub struct Daemon {
     pub goodconfig: Goodconfig,
 }
 
+#[derive(Deserialize, Debug, Clone, Default, clap::Args)]
+#[serde(default)]
+pub struct Keychain {
+    /// Acquire and recover relay tokens using the macOS Keychain cache
+    #[arg(long = "keychain", id = "keychain")]
+    pub enabled: bool,
+    /// Allow macOS Keychain authorization prompts
+    #[arg(long = "keychain-allow-ui", requires = "keychain")]
+    pub allow_ui: bool,
+    /// Exact cache account for the direct relay or two-hop egress
+    #[arg(long = "keychain-account", requires = "keychain")]
+    pub account: Option<String>,
+    /// Exact Apple ingress cache account for a two-hop route
+    #[arg(long = "keychain-ingress-account", requires = "keychain")]
+    pub ingress_account: Option<String>,
+    /// Path to keychain_export.py (defaults to tools/keychain_export.py)
+    #[arg(long = "keychain-exporter", requires = "keychain")]
+    pub exporter: Option<PathBuf>,
+}
+
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct Goodconfig {
     /// empty = relayd's own listener
@@ -58,20 +88,34 @@ pub struct Goodconfig {
     pub proxy: String,
 }
 
-fn default_mode() -> String { "off".into() }
-fn default_dylib() -> String { "tools/policy/policy.dylib".into() }
-fn default_listen() -> String { "127.0.0.1:18083".into() }
-fn default_config() -> String { "servers.json".into() }
-fn default_bundle() -> String { "tokens/bundle.json".into() }
-fn default_vendor() -> String { "CloudFlare".into() }
-fn default_interval() -> u64 { 1800 }
-fn default_refresh() -> u64 { 6 * 3600 }
-fn default_uid() -> u32 { 501 }
+fn default_mode() -> String {
+    "off".into()
+}
+fn default_dylib() -> String {
+    "tools/policy/policy.dylib".into()
+}
+fn default_listen() -> String {
+    "127.0.0.1:18083".into()
+}
+fn default_config() -> String {
+    "servers.json".into()
+}
+fn default_vendor() -> String {
+    "CloudFlare".into()
+}
+fn default_interval() -> u64 {
+    1800
+}
+fn default_refresh() -> u64 {
+    6 * 3600
+}
+fn default_uid() -> u32 {
+    501
+}
 
 impl Daemon {
     pub fn load(path: &str) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("config: read {path}"))?;
+        let raw = std::fs::read_to_string(path).with_context(|| format!("config: read {path}"))?;
         toml::from_str(&raw).with_context(|| format!("config: parse {path}"))
     }
 }

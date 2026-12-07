@@ -5,17 +5,31 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::masque;
+use crate::{masque, recovery};
+
+pub enum Pool {
+    Bundle(Vec<masque::Options>),
+    Keychain(recovery::KeychainPool),
+}
+
+impl Pool {
+    pub async fn dial(&mut self, origin: &str, verbose: bool) -> Result<masque::Tunnel> {
+        match self {
+            Self::Bundle(edges) => recovery::dial_edges(edges, origin, verbose, false).await,
+            Self::Keychain(pool) => pool.dial(origin, verbose).await,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Handler {
     pub verbose: bool,
-    pub pool: Arc<AsyncMutex<Vec<masque::Options>>>,
+    pub pool: Arc<AsyncMutex<Pool>>,
 }
 
 fn reply_ok() -> [u8; 10] {
@@ -114,20 +128,7 @@ async fn handle_client(mut c: TcpStream, h: Handler) -> Result<()> {
 }
 
 async fn dial_origin(h: &Handler, origin: &str) -> Result<masque::Tunnel> {
-    let pool = h.pool.lock().await;
-    let mut last = None;
-    for o in pool.iter() {
-        match masque::dial(o, origin).await {
-            Ok(t) => return Ok(t),
-            Err(e) => {
-                if h.verbose {
-                    log::info!("dial {} failed: {e}", o.host);
-                }
-                last = Some(e);
-            }
-        }
-    }
-    Err(last.unwrap_or_else(|| anyhow!("empty relay pool")))
+    h.pool.lock().await.dial(origin, h.verbose).await
 }
 
 async fn handle_connect(c: &mut TcpStream, h: Handler) -> Result<()> {
@@ -147,7 +148,7 @@ async fn handle_connect(c: &mut TcpStream, h: Handler) -> Result<()> {
             Ok(())
         }
         Err(e) => {
-            log::warn!("CONNECT {origin} failed: {e}");
+            log::warn!("CONNECT {origin} failed: {e:#}");
             c.write_all(&reply_err(0x04)).await?; // host unreachable
             Ok(())
         }
@@ -215,7 +216,7 @@ async fn handle_udp(c: TcpStream, h: Handler) -> Result<()> {
                 let t = match dial_origin(&h, &origin).await {
                     Ok(t) => t,
                     Err(e) => {
-                        log::warn!("udp dial {origin} failed: {e}");
+                        log::warn!("udp dial {origin} failed: {e:#}");
                         continue;
                     }
                 };

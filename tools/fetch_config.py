@@ -70,11 +70,13 @@ def walk_servers(blob, path=""):
     for fn, wt, v in fields:
         d.setdefault(fn, []).append(v)
     if 2 in d and isinstance(d[2][0], (bytes, bytearray)) and d[2][0].startswith(b"https://") and 6 in d:
+        pins = [pin for entry in d.get(3, []) if (pin := spki_info(entry)) is not None]
         srv = {
             "kind": d[1][0] if 1 in d else None,
             "url": d[2][0].decode(),
             "vendor": d[6][0].decode() if isinstance(d[6][0], bytes) else str(d[6][0]),
-            "pin_tls": spki_info(d[3][0]) if 3 in d else None,
+            "pin_tls": pins[0] if pins else None,
+            "alternate_tls_pins": pins[1:],
             "token_key": spki_info(d[4][0]) if 4 in d else None,
             "protocol": d[9][0].decode() if 9 in d and isinstance(d[9][0], bytes) else None,
             "preferred_path": d[8][0].decode() if 8 in d and isinstance(d[8][0], bytes) else None,

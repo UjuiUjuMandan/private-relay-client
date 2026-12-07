@@ -2,8 +2,10 @@
 //! token Keychain stores (build_mint_bundle.py) or mint capture.
 
 use anyhow::{bail, Context, Result};
-use base64::Engine;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+const APPLE_EPOCH_UNIX: i64 = 978_307_200;
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct MintToken {
@@ -35,6 +37,13 @@ pub struct Blob {
     pub key_id: [u8; 8],
     pub lead: u8,
     pub expires: Option<i64>,
+    pub(crate) fingerprint: [u8; 32],
+}
+
+impl Blob {
+    pub fn scheme(&self) -> &'static str {
+        if self.lead == 0 { "PrivateToken" } else { "PrivacyToken" }
+    }
 }
 
 impl Bundle {
@@ -51,7 +60,10 @@ impl Bundle {
         for s in &self.stores {
             for t in &s.tokens {
                 for b in &t.blobs {
-                    if let Ok(Some(blob)) = parse_blob(&s.acct, b) {
+                    if let Some(mut blob) = parse_blob(&s.acct, b) {
+                        blob.expires = t.exp_apple_epoch
+                            .and_then(|seconds| i64::try_from(seconds).ok())
+                            .and_then(|seconds| seconds.checked_add(APPLE_EPOCH_UNIX));
                         out.push(blob);
                     }
                 }
@@ -62,27 +74,22 @@ impl Bundle {
 }
 
 /// Decode + sanity-parse one token blob: [lead byte, keyID(8), ...].
-fn parse_blob(vendor: &str, b64: &str) -> Result<Option<Blob>> {
-    let raw = base64::engine::general_purpose::URL_SAFE
-        .decode(b64.trim_end_matches('='))
-        .unwrap_or_else(|_| {
-            base64::engine::general_purpose::STANDARD
-                .decode(b64.trim_end_matches('=').to_owned())
-                .unwrap_or_default()
-        });
+fn parse_blob(vendor: &str, b64: &str) -> Option<Blob> {
+    let raw = crate::config::decode_b64(b64).ok()?;
     if raw.len() < 9 {
-        return Ok(None);
+        return None;
     }
     let lead = raw[0];
     let mut key_id = [0u8; 8];
     key_id.copy_from_slice(&raw[1..9]);
-    Ok(Some(Blob {
+    Some(Blob {
         vendor: vendor.to_string(),
         b64: b64.to_string(),
         key_id,
         lead,
         expires: None,
-    }))
+        fingerprint: Sha256::digest(&raw).into(),
+    })
 }
 
 /// Best (freshest-lead / arbitrary but stable) token for a vendor; exact name match.
