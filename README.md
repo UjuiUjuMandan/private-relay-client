@@ -376,6 +376,16 @@ counts tier-2 policies, builds the `NSPConfiguration`/`NSPSignatureInfo` archive
 (pure-Rust binary-plist writer) and imports them with `defaults` — this is what
 makes the system-side Private Relay work in a non-supported region.
 
+**Pin refresh** (`pins_refresh`, default every 6 h, 0 = off, all modes incl.
+`unmanaged`): the RPK relay edges have no CA identity — the SPKI pin in
+`servers.json` is the *only* authentication anchor — and Apple rotates those
+keys. The refresh fetches the signed config through relayd's own listener,
+verifies the wrapper signature, and adopts rotated `pin_tls` SPKIs into
+`servers.json` plus the live pool (rotations are logged). Without it a rotation
+degrades every dial to a TOFU warning (bundle mode) or a hard pin-mismatch
+failure (keychain mode). Degenerate responses (region-locked stub configs with
+almost no egress entries) are refused, never adopted.
+
 launchd plist (KeepAlive, runs at load):
 
 ```xml

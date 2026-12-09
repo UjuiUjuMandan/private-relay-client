@@ -3,7 +3,7 @@
 //! SOCKS5 front-end -> MASQUE CONNECT -> relay edge -> origin. Tokens and the
 //! edge list come from tokens/bundle.json + servers.json (see RESEARCH.md).
 
-use relayd::{conf, config, daemon, masque, recovery, socks, tokens};
+use relayd::{conf, config, daemon, masque, pins, recovery, socks, tokens};
 
 use std::sync::Arc;
 
@@ -231,7 +231,7 @@ struct TestArgs {
     verbose: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 struct RouteArgs {
     /// Relay server configuration
     #[arg(long, default_value = "servers.json")]
@@ -413,6 +413,75 @@ async fn run_socks(args: SocksArgs) -> Result<()> {
             }
         });
     }
+    if args.pins_refresh > 0 {
+        let route = args.route.clone();
+        let pool = handler.pool.clone();
+        let listen = args.listen.clone();
+        let servers_path = route.config.clone();
+        let period = std::time::Duration::from_secs(args.pins_refresh);
+        log::info!(
+            "pins refresh: signed-config pin check every {}s via {listen}",
+            period.as_secs()
+        );
+        tokio::spawn(async move {
+            // first check immediately at startup (closes the TOFU
+            // window of a stale servers.json), then on the cadence;
+            // failures retry after a short backoff.
+            let backoff = std::time::Duration::from_secs(60);
+            let mut next = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep_until(next).await;
+                let listen = listen.clone();
+                let servers_path = servers_path.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    pins::fetch_and_apply(&listen, &servers_path)
+                })
+                .await
+                .context("pins refresh task")
+                .and_then(|r| r);
+                match res {
+                    Ok(report) => {
+                        if report.changed() > 0 {
+                            log::info!(
+                                "pins refresh: {} rotation(s), {} new edge(s) adopted ({} edges verified)",
+                                report.rotations,
+                                report.added,
+                                report.edges
+                            );
+                            let mut p = pool.lock().await;
+                            match &mut *p {
+                                socks::Pool::Keychain(kp) => match kp.reload() {
+                                    Ok(()) => log::info!("pins refresh: keychain pool reloaded"),
+                                    Err(e) => {
+                                        log::warn!("pins refresh: keychain reload failed: {e:#}")
+                                    }
+                                },
+                                socks::Pool::Bundle(edges) => match route.legacy_pool() {
+                                    Ok(new) => {
+                                        *edges = new;
+                                        log::info!("pins refresh: bundle pool rebuilt");
+                                    }
+                                    Err(e) => {
+                                        log::warn!("pins refresh: pool rebuild failed: {e:#}")
+                                    }
+                                },
+                            }
+                        } else {
+                            log::debug!(
+                                "pins refresh: no change ({} edges verified)",
+                                report.edges
+                            );
+                        }
+                        next = tokio::time::Instant::now() + period;
+                    }
+                    Err(e) => {
+                        log::warn!("pins refresh failed: {e:#}; retrying in {backoff:?}");
+                        next = tokio::time::Instant::now() + backoff;
+                    }
+                }
+            }
+        });
+    }
     if args.refresh > 0 {
         let route = args.route;
         let pool = handler.pool.clone();
@@ -450,6 +519,12 @@ struct SocksArgs {
     /// Re-read the bundle file every N seconds (0 = off)
     #[arg(long, default_value_t = 6 * 3600)]
     refresh: u64,
+    /// Refresh relay-edge TLS pins from the signed config every N
+    /// seconds (0 = off): fetch via the own listener, verify the
+    /// wrapper signature, adopt rotated pin_tls SPKIs into
+    /// servers.json and the live pool
+    #[arg(long, default_value_t = 6 * 3600)]
+    pins_refresh: u64,
     /// Re-export and load the Keychain cache every N seconds (0 = off)
     #[arg(long, requires = "keychain")]
     keychain_export_interval: Option<u64>,
@@ -501,6 +576,7 @@ async fn run_daemon(a: DaemonArgs) -> Result<()> {
         },
         verbose: a.verbose,
         refresh: c.refresh,
+        pins_refresh: c.pins_refresh,
         keychain_export_interval: c.keychain_export_interval,
     })
     .await

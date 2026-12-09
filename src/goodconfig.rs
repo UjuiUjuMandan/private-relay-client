@@ -160,6 +160,14 @@ pub fn installed_etag_matches(expect: &str) -> bool {
 
 /// GET the signed config wrapper through our own SOCKS5 listener.
 fn fetch(socks_listen: &str) -> Result<Vec<u8>> {
+    fetch_to(socks_listen, "/tmp/gc_body.bin")
+}
+
+/// GET the signed config wrapper via a SOCKS5 route, into `out_path`.
+/// Shared with the pins refresh (which uses its own tmp file so the
+/// daemon-thread goodconfig fetch and the pins fetch never race on
+/// the output path).
+pub(crate) fn fetch_to(socks_listen: &str, out_path: &str) -> Result<Vec<u8>> {
     let model = Command::new("sysctl").arg("-n").arg("hw.model").output()?;
     let ver = Command::new("sw_vers").arg("-productVersion").output()?;
     let build = Command::new("sw_vers").arg("-buildVersion").output()?;
@@ -171,7 +179,7 @@ fn fetch(socks_listen: &str) -> Result<Vec<u8>> {
     );
     let out = Command::new("curl")
         .args([
-            "-sS", "-f", "-m", "40", "-o", "/tmp/gc_body.bin", URL,
+            "-sS", "-f", "-m", "40", "-o", out_path, URL,
             "--socks5-hostname", socks_listen,
             "-H", &format!("X-Mask-Client-Info: {client_info}"),
             "-H", "X-Mask-User-Tier: SUBSCRIBER_UNLIMITED",
@@ -181,7 +189,7 @@ fn fetch(socks_listen: &str) -> Result<Vec<u8>> {
     if !out.status.success() {
         bail!("fetch failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(std::fs::read("/tmp/gc_body.bin")?)
+    Ok(std::fs::read(out_path)?)
 }
 
 pub struct SplitOk {
@@ -245,21 +253,45 @@ fn varint(b: &[u8], mut i: usize) -> Result<(usize, usize)> {
 
 /// ECDSA P-256 verify via openssl (same trust path as the Python
 /// tool: signature over the config with the leaf's embedded pubkey).
+/// Uses per-call temp paths: the pins-refresh thread and the
+/// goodconfig thread both `split()` responses concurrently.
 fn verify_sig(cfg: &[u8], sig: &[u8], leaf: &[u8]) -> Result<bool> {
-    std::fs::write("/tmp/gc_leaf.der", leaf)?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tag = format!(
+        "/tmp/gc_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let (leaf_p, pub_p, sig_p, cfg_p) = (
+        format!("{tag}_leaf.der"),
+        format!("{tag}_pub.pem"),
+        format!("{tag}_sig.bin"),
+        format!("{tag}_cfg.bin"),
+    );
+    let cleanup = || {
+        for p in [&leaf_p, &pub_p, &sig_p, &cfg_p] {
+            let _ = std::fs::remove_file(p);
+        }
+    };
+    std::fs::write(&leaf_p, leaf)?;
     let pubkey = Command::new("openssl")
-        .args(["x509", "-inform", "DER", "-in", "/tmp/gc_leaf.der", "-pubkey", "-noout"])
+        .args(["x509", "-inform", "DER", "-in", &leaf_p, "-pubkey", "-noout"])
         .output()?;
     if !pubkey.status.success() {
+        cleanup();
         bail!("openssl x509: {}", String::from_utf8_lossy(&pubkey.stderr));
     }
-    std::fs::write("/tmp/gc_pub.pem", pubkey.stdout)?;
-    std::fs::write("/tmp/gc_sig.bin", sig)?;
-    std::fs::write("/tmp/gc_cfg.bin", cfg)?;
+    std::fs::write(&pub_p, pubkey.stdout)?;
+    std::fs::write(&sig_p, sig)?;
+    std::fs::write(&cfg_p, cfg)?;
     let r = Command::new("openssl")
-        .args(["dgst", "-sha256", "-verify", "/tmp/gc_pub.pem", "-signature", "/tmp/gc_sig.bin", "/tmp/gc_cfg.bin"])
-        .output()?;
-    Ok(String::from_utf8_lossy(&r.stdout).contains("Verified OK"))
+        .args([
+            "dgst", "-sha256", "-verify", &pub_p, "-signature", &sig_p, &cfg_p,
+        ])
+        .output();
+    cleanup();
+    Ok(r.map(|o| String::from_utf8_lossy(&o.stdout).contains("Verified OK")).unwrap_or(false))
 }
 
 /// Count tier-2 policies via the prebuilt helper.

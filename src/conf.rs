@@ -42,6 +42,11 @@ pub struct Daemon {
     /// token bundle refresh, seconds (0 = off)
     #[serde(default = "default_refresh")]
     pub refresh: u64,
+    /// relay-edge TLS pin refresh, seconds (0 = off): re-fetch the
+    /// signed config, verify the signature, adopt rotated `pin_tls`
+    /// SPKIs into servers.json + the live pool
+    #[serde(default = "default_pins_refresh")]
+    pub pins_refresh: u64,
     /// GUI session uid that owns NSP
     #[serde(default = "default_uid")]
     pub uid: u32,
@@ -107,6 +112,9 @@ fn default_interval() -> u64 {
     1800
 }
 fn default_refresh() -> u64 {
+    6 * 3600
+}
+fn default_pins_refresh() -> u64 {
     6 * 3600
 }
 fn default_uid() -> u32 {

@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod goodconfig;
 pub mod payload;
 pub mod masque;
+pub mod pins;
 pub mod recovery;
 pub mod socks;
 pub mod tls;

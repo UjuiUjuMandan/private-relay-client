@@ -15,6 +15,13 @@ geohash = "wx4f"
 interval = 1800  # goodconfig install period, seconds
 refresh  = 21600  # token bundle refresh, seconds (0 = off)
 
+# relay-edge TLS pin refresh, seconds (0 = off): re-fetch the signed
+# config via the own listener, verify its signature, adopt rotated
+# pin_tls SPKIs into servers.json + the live pool. RPK edges rotate
+# their keys; without this a rotation turns every dial into a TOFU
+# warning (bundle mode) or a pin-mismatch failure (keychain mode).
+pins_refresh = 21600
+
 # transport for the SOCKS relay dials:
 #   false = h2/TCP  — works on every verified route (default)
 #   true  = h3/QUIC — Cloudflare single-hop + Apple→Fastly/CF chains
