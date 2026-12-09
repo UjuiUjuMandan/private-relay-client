@@ -88,6 +88,9 @@ pub async fn serve_tcp(listener: TcpListener, h: Handler) {
             Ok(x) => x,
             Err(e) => {
                 log::warn!("accept: {e}");
+                // brief pause so an EMFILE/storm doesn't spin the
+                // accept loop at full CPU
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 continue;
             }
         };
@@ -128,7 +131,23 @@ async fn handle_client(mut c: TcpStream, h: Handler) -> Result<()> {
 }
 
 async fn dial_origin(h: &Handler, origin: &str) -> Result<masque::Tunnel> {
-    h.pool.lock().await.dial(origin, h.verbose).await
+    // Snapshot the edge list under the lock and dial OUTSIDE it: a
+    // dial is QUIC + TLS + CONNECT (~0.5-1 s); holding the pool lock
+    // across dials serialized every concurrent client CONNECT —
+    // parallel clients (Telegram) timed out, retried, and exhausted
+    // the FD limit.
+    let edges = {
+        let mut p = h.pool.lock().await;
+        match &mut *p {
+            Pool::Bundle(edges) => edges.clone(),
+            Pool::Keychain(pool) => {
+                // the Keychain dial needs the pool's retry state
+                // (&mut): this mode keeps the lock for now.
+                return pool.dial(origin, h.verbose).await;
+            }
+        }
+    };
+    recovery::dial_edges(&edges, origin, h.verbose, false).await
 }
 
 async fn handle_connect(c: &mut TcpStream, h: Handler) -> Result<()> {
@@ -144,7 +163,28 @@ async fn handle_connect(c: &mut TcpStream, h: Handler) -> Result<()> {
             let (mut tr, mut tw) = tokio::io::split(&mut tunnel);
             let up = async { tokio::io::copy(&mut cr, &mut tw).await };
             let down = async { tokio::io::copy(&mut tr, &mut cw).await };
-            let _ = tokio::join!(up, down);
+            tokio::pin!(up, down);
+            // EITHER direction ending tears the tunnel down. join!
+            // waited for both forever: a relay that never EOFs a
+            // CONNECT whose client went away kept the task, the edge
+            // TLS/QUIC connection and both sockets open — churning
+            // clients (Telegram) exhausted FDs until restart.
+            let client_gone = tokio::select! {
+                _ = up.as_mut() => true,
+                _ = down.as_mut() => false,
+            };
+            if client_gone {
+                // the client closed its write side; a response tail may
+                // still be in flight — drain it, bounded.
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    down,
+                )
+                .await;
+            }
+            // drop (implicit at return): the tunnel's writer channel
+            // ends → the relay connection shuts down → the reader/writer
+            // tasks exit. Nothing leaks.
             Ok(())
         }
         Err(e) => {
@@ -176,12 +216,17 @@ async fn handle_udp(c: TcpStream, h: Handler) -> Result<()> {
     }
     c.write_all(&rep).await?;
     c.flush().await?;
-    // keep the TCP association open until the client closes it
-    // hold the TCP association open until the client closes it
+    // association lifetime = the client's TCP connection. When it
+    // closes, `gone` fires and every cached tunnel tears down (the
+    // map clears and each reader task selects on `gone` too) — the
+    // old loop blocked on recv_from forever and leaked the tunnels.
+    let (gone_tx, mut gone_rx) = tokio::sync::watch::channel(false);
+    let gone_tx2 = gone_tx.clone();
     let (mut cr, _cw) = tokio::io::split(c);
     tokio::spawn(async move {
         let mut sink = tokio::io::sink();
         let _ = tokio::io::copy(&mut cr, &mut sink).await;
+        let _ = gone_tx2.send(true);
     });
 
     // destination -> established tunnel + the client UDP address it belongs to
@@ -190,9 +235,15 @@ async fn handle_udp(c: TcpStream, h: Handler) -> Result<()> {
     > = Arc::new(Mutex::new(HashMap::new()));
     let mut buf = [0u8; 65535];
     loop {
-        let (n, from) = match bound.recv_from(&mut buf).await {
-            Ok(x) => x,
-            Err(e) => return Err(e).context("udp recv"),
+        let (n, from) = tokio::select! {
+            _ = gone_rx.changed() => break,
+            r = bound.recv_from(&mut buf) => match r {
+                Ok(x) => x,
+                Err(e) => {
+                    let _ = gone_tx.send(true);
+                    return Err(e).context("udp recv");
+                }
+            },
         };
         if n < 4 {
             continue;
@@ -226,27 +277,35 @@ async fn handle_udp(c: TcpStream, h: Handler) -> Result<()> {
                 let map = streams.clone();
                 let origin2 = origin.clone();
                 let port2 = port;
+                let mut rx_gone = gone_rx.clone();
                 tokio::spawn(async move {
                     let mut chunk = [0u8; 65535];
                     loop {
-                        let mut guard = reader_t.lock().await;
-                        let nread = tokio::io::AsyncReadExt::read(&mut *guard, &mut chunk)
-                            .await
-                            .unwrap_or(0);
-                        drop(guard);
+                        // end on tunnel EOF OR the association dying —
+                        // the lock+read is cancel-safe
+                        let nread = tokio::select! {
+                            _ = rx_gone.changed() => 0,
+                            n = async {
+                                let mut g = reader_t.lock().await;
+                                tokio::io::AsyncReadExt::read(&mut *g, &mut chunk).await
+                            } => n.unwrap_or(0),
+                        };
                         if nread == 0 {
                             break;
                         }
-                        // wrap in a SOCKS datagram reply (ATYP domain, orig addr)
-                        let mut dgram = vec![0x01];
-                        match host_ip(&origin2) {
-                            Some(ip4) => dgram.extend_from_slice(&ip4.octets()),
-                            None => {
-                                dgram.push(0x03);
-                                let hname = crate::masque::host_of(&origin2);
-                                dgram.push(hname.len() as u8);
-                                dgram.extend_from_slice(hname.as_bytes());
-                            }
+                        // SOCKS UDP reply head: RSV(2) FRAG(1) ATYP addr port
+                        let mut dgram = vec![0x00, 0x00, 0x00];
+                        let hname = crate::masque::host_of(&origin2);
+                        if let Ok(v6) = hname.parse::<std::net::Ipv6Addr>() {
+                            dgram.push(0x04);
+                            dgram.extend_from_slice(&v6.octets());
+                        } else if let Some(ip4) = host_ip(&origin2) {
+                            dgram.push(0x01);
+                            dgram.extend_from_slice(&ip4.octets());
+                        } else {
+                            dgram.push(0x03);
+                            dgram.push(hname.len() as u8);
+                            dgram.extend_from_slice(hname.as_bytes());
                         }
                         dgram.extend_from_slice(&port2.to_be_bytes());
                         dgram.extend_from_slice(&chunk[..nread]);
@@ -264,6 +323,11 @@ async fn handle_udp(c: TcpStream, h: Handler) -> Result<()> {
             log::warn!("udp write {origin}: {e}");
         }
     }
+    // client gone: drop the map's tunnel refs; the readers exit on
+    // `gone`, drop theirs, and each tunnel's writer channel ends →
+    // relay connection shutdown. Nothing leaks.
+    streams.lock().unwrap().clear();
+    Ok(())
 }
 
 fn host_ip(origin: &str) -> Option<std::net::Ipv4Addr> {
