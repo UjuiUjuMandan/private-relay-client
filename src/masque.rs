@@ -1,8 +1,10 @@
 //! MASQUE tunnel client: hand-rolled h2 (TCP) transport with the token
 //! headers — byte-for-byte the wire format of the archived Go client
 //! (SETTINGS enable-connect + 1 MiB windows, HPACK literal headers,
-//! one h2 connection per dial).
+//! one h2 connection per dial) — and a pooled h3 transport (one
+//! long-lived QUIC connection per edge, CONNECT streams shared).
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -1286,11 +1288,39 @@ pub async fn probe_inner_tls(tunnel: &mut Tunnel, origin: &str) -> Result<String
     Ok(String::from_utf8_lossy(&buf).to_string())
 }
 
-/// Dial the edge over QUIC/h3 and open one CONNECT tunnel to `origin`.
-/// Mirrors the proven two-hop probe (examples/quinn_h3.rs): quinn +
-/// vendored-rustls RPK verifier, 8-byte Initial DCID, h3 crate for the
-/// request stream. Tunnel data flows on the bidirectional stream body.
-pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
+// ---- pooled h3 edge connections ------------------------------------
+//
+// One long-lived QUIC + h3 connection per edge host, shared by every
+// CONNECT stream — the native client's model (RFC 9114 §3.3: a
+// client SHOULD NOT open more than one h3 connection to the same
+// endpoint). Per-request cost drops from a full QUIC+TLS handshake
+// to one stream open. The pool entry keeps one SendRequest clone
+// alive (dropping the last one closes the h3 connection), and the
+// driver JoinHandle doubles as the liveness check: a finished driver
+// means the next dial re-establishes fresh (re-resolving the edge).
+
+struct H3Edge {
+    driver: tokio::task::JoinHandle<()>,
+    tx: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+}
+
+type H3Cell = Arc<tokio::sync::Mutex<Option<Arc<H3Edge>>>>;
+static H3_POOL: std::sync::OnceLock<tokio::sync::Mutex<HashMap<String, H3Cell>>> =
+    std::sync::OnceLock::new();
+
+async fn h3_cell(host: &str) -> H3Cell {
+    let mut pool = H3_POOL
+        .get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .await;
+    pool.entry(host.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+        .clone()
+}
+
+/// Establish one edge connection: QUIC (RPK/CA config per Options,
+/// 8-byte Initial DCID, 15 s keepalive) + h3 handshake.
+async fn h3_dial_edge(o: &Options) -> Result<Arc<H3Edge>> {
     use quinn::crypto::rustls::QuicClientConfig;
 
     let sni = o.sni();
@@ -1310,6 +1340,10 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
         let mut g = quinn_proto::RandomConnectionIdGenerator::new(8);
         g.generate_cid()
     }));
+    // hold the pooled connection through idle periods
+    let mut tc = quinn::TransportConfig::default();
+    tc.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
+    qcfg.transport_config(Arc::new(tc));
 
     // resolve the edge; fake-IP answers (any resolver-side mapping) are
     // skipped — dial only real addresses
@@ -1338,34 +1372,44 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
                     conn = Some(connected);
                     break;
                 }
-                Ok(Err(e)) => last = Some(anyhow::anyhow!("quic {addr}: {e}")),
-                Err(_) => last = Some(anyhow::anyhow!("quic {addr}: timeout")),
+                Ok(Err(e)) => last = Some(anyhow!("quic {addr}: {e}")),
+                Err(_) => last = Some(anyhow!("quic {addr}: timeout")),
             },
-            Err(e) => last = Some(anyhow::anyhow!("quic {addr}: {e}")),
+            Err(e) => last = Some(anyhow!("quic {addr}: {e}")),
         }
     }
-    let conn = conn.ok_or_else(|| last.unwrap_or_else(|| anyhow::anyhow!("no edge addr")))?;
+    let conn = conn.ok_or_else(|| last.unwrap_or_else(|| anyhow!("no edge addr")))?;
     log::debug!("quic connected to {} ({})", o.host, sni);
 
     let h3_conn = h3_quinn::Connection::new(conn);
-    let (mut driver, mut tx) = h3::client::new(h3_conn).await?;
-    tokio::spawn(async move {
+    let (mut driver, tx) = h3::client::new(h3_conn).await?;
+    let driver = tokio::spawn(async move {
         let e = driver.wait_idle().await;
         log::debug!("h3 driver: {e:?}");
     });
+    Ok(Arc::new(H3Edge { driver, tx }))
+}
 
-    let target = o.connect_target.clone().unwrap_or_else(|| {
-        // Akamai gh-g 400s CONNECT authorities that carry a port; strip it.
-        if o.host.contains("akaquill") || o.host.contains("akadns") {
-            match split_host_port(origin) {
-                Some((h, _)) if origin.starts_with('[') => format!("[{h}]"),
-                Some((h, _)) => h,
-                None => origin.to_string(),
-            }
-        } else {
-            origin.to_string()
+/// Get the shared edge connection, dialing fresh when absent or dead.
+/// The per-edge lock is held across dialing: a burst of concurrent
+/// first requests waits for and then shares the one connection.
+async fn h3_edge(o: &Options) -> Result<Arc<H3Edge>> {
+    let cell = h3_cell(&o.host).await;
+    let mut slot = cell.lock().await;
+    if let Some(e) = slot.as_ref() {
+        if !e.driver.is_finished() {
+            return Ok(e.clone());
         }
-    });
+        log::debug!("h3 pool: {} connection gone; re-dialing", o.host);
+    }
+    let edge = h3_dial_edge(o).await?;
+    *slot = Some(edge.clone());
+    Ok(edge)
+}
+
+/// The per-request CONNECT request (token + geohash headers, RFC 9298
+/// path for the native connect-udp shape).
+fn h3_connect_request(o: &Options, target: &str, origin: &str) -> Result<http::Request<()>> {
     let mut req = if o.connect_udp {
         // Native NSP shape (§25): CONNECT-UDP — RFC 9298 path is
         // /.well-known/masque/udp/{host}/{port}/ (slash-separated — a
@@ -1402,8 +1446,51 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
     if let Some(g) = &o.geohash {
         req = req.header("sec-ch-geohash", format!("\"{g}\""));
     }
-    let req = req.body(()).context("h3 request")?;
-    let mut stream = tx.send_request(req).await?;
+    req.body(()).context("h3 request")
+}
+
+/// Dial the edge over QUIC/h3 and open one CONNECT tunnel to `origin`.
+/// Mirrors the proven two-hop probe (examples/quinn_h3.rs): quinn +
+/// vendored-rustls RPK verifier, 8-byte Initial DCID, h3 crate for the
+/// request stream. The QUIC+h3 connection is pooled per edge (see the
+/// H3Edge pool above); every request is one stream on the shared
+/// connection. Tunnel data flows on the bidirectional stream body.
+pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
+    let target = o.connect_target.clone().unwrap_or_else(|| {
+        // Akamai gh-g 400s CONNECT authorities that carry a port; strip it.
+        if o.host.contains("akaquill") || o.host.contains("akadns") {
+            match split_host_port(origin) {
+                Some((h, _)) if origin.starts_with('[') => format!("[{h}]"),
+                Some((h, _)) => h,
+                None => origin.to_string(),
+            }
+        } else {
+            origin.to_string()
+        }
+    });
+
+    // pooled send_request, one retry when the shared connection died
+    // between the pool check and the stream open
+    let mut stream = None;
+    let mut err = None;
+    for _ in 0..2 {
+        let edge = h3_edge(o).await?;
+        let req = h3_connect_request(o, &target, origin)?;
+        match edge.tx.clone().send_request(req).await {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => {
+                let dead = edge.driver.is_finished();
+                err = Some(anyhow!("h3 send_request to {}: {e}", o.host));
+                if !dead {
+                    break; // stream-level problem: don't thrash the pool
+                }
+            }
+        }
+    }
+    let mut stream = stream.ok_or_else(|| err.unwrap())?;
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         stream.recv_response(),
@@ -1450,7 +1537,8 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
     });
 
     tokio::spawn(async move {
-        let mut tx = tx; // keep the h3 connection alive for this tunnel
+        // no SendRequest keep-alive here: the pool holds the master
+        // clone for the shared connection's lifetime
         while let Some(m) = out_rx.recv().await {
             match m {
                 ToWriter::Data(d, _end) => {
@@ -1464,7 +1552,6 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
                 }
             }
         }
-        let _ = tx; // silence unused in short paths
     });
 
     Ok(Tunnel {
