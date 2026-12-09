@@ -133,7 +133,7 @@ async fn dial_origin(h: &Handler, origin: &str) -> Result<masque::Tunnel> {
 
 async fn handle_connect(c: &mut TcpStream, h: Handler) -> Result<()> {
     let (host, port) = read_addr(c).await?;
-    let origin = format!("{host}:{port}");
+    let origin = origin_of(&host, port);
     match dial_origin(&h, &origin).await {
         Ok(mut tunnel) => {
             c.write_all(&reply_ok()).await?;
@@ -202,7 +202,7 @@ async fn handle_udp(c: TcpStream, h: Handler) -> Result<()> {
         let Some((addr, port, hdr_len)) = parse_datagram_head(pkt) else {
             continue;
         };
-        let origin = format!("{addr}:{port}");
+        let origin = origin_of(&addr, port);
         let payload = pkt[hdr_len..].to_vec();
 
         // establish lazily; reader task replies to the client via `bound`
@@ -272,6 +272,16 @@ fn host_ip(origin: &str) -> Option<std::net::Ipv4Addr> {
         std::net::SocketAddr::V4(v4) => Some(*v4.ip()),
         _ => None,
     })
+}
+
+/// host:port with IPv6 literals bracketed (RFC 3986): the SOCKS
+/// ATYP-4 host is a bare v6 literal — "[v6]:80", never "v6:80".
+fn origin_of(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 /// Parse the SOCKS5 datagram head; returns (host, port, header length).

@@ -197,11 +197,42 @@ pub fn chained_edges(
     Ok(ingress)
 }
 
-pub fn host_of(host_port: &str) -> String {
-    match host_port.rsplit_once(':') {
-        Some((h, _)) => h.to_string(),
-        None => host_port.to_string(),
+/// Split "host:port" / "[v6]:port" into (bare host, port).
+pub fn split_host_port(s: &str) -> Option<(String, String)> {
+    if let Some(rest) = s.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let port = rest.get(end + 2..)?; // skip "]:"
+        return Some((rest[..end].to_string(), port.to_string()));
     }
+    let (h, p) = s.rsplit_once(':')?;
+    Some((h.to_string(), p.to_string()))
+}
+
+pub fn host_of(host_port: &str) -> String {
+    split_host_port(host_port)
+        .map(|(h, _)| h)
+        .unwrap_or_else(|| host_port.to_string())
+}
+
+/// Authority form of an origin: a bare IPv6 literal gets brackets
+/// (RFC 3986 host:port is ambiguous without them — "a::b:80" is
+/// itself a valid address). A trailing ":port" wins when the head is
+/// a real v6 literal; a string that parses as a whole address and
+/// nothing else is a portless literal.
+pub fn bracket_v6(origin: &str) -> String {
+    if origin.starts_with('[') || !origin.contains(':') {
+        return origin.to_string();
+    }
+    if let Some((h, p)) = origin.rsplit_once(':') {
+        let portish = !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+        if portish && h != "::" && h.parse::<std::net::Ipv6Addr>().is_ok() {
+            return format!("[{h}]:{p}");
+        }
+    }
+    if origin.parse::<std::net::Ipv6Addr>().is_ok() {
+        return format!("[{origin}]"); // bare v6, no port
+    }
+    origin.to_string()
 }
 
 // ---------------- h2 framing ----------------
@@ -489,6 +520,10 @@ async fn tls_to_edge<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 }
 
 pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
+    // IPv6-literal origins arrive bare from some callers — authority
+    // form (brackets) everywhere downstream.
+    let origin = bracket_v6(origin);
+    let origin = origin.as_str();
     if o.quic {
         return dial_quic(o, origin).await;
     }
@@ -1222,13 +1257,15 @@ pub async fn probe_inner_tls(tunnel: &mut Tunnel, origin: &str) -> Result<String
     let cfg = crate::tls::webpki_config(provider)?;
     let connector = TlsConnector::from(Arc::new(cfg));
     let host = host_of(origin);
+    // Host header needs brackets for a v6 literal; ServerName wants it bare
+    let host_hdr = if host.contains(':') { format!("[{host}]") } else { host.clone() };
     let name = ServerName::try_from(host.clone()).context("probe sni")?;
     let mut tls = connector
         .connect(name, tunnel)
         .await
         .context("inner TLS handshake")?;
     tls.write_all(
-        format!("GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: relayd-probe/0.2\r\nConnection: close\r\n\r\n")
+        format!("GET / HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: relayd-probe/0.2\r\nConnection: close\r\n\r\n")
             .as_bytes(),
     )
     .await?;
@@ -1320,7 +1357,11 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
     let target = o.connect_target.clone().unwrap_or_else(|| {
         // Akamai gh-g 400s CONNECT authorities that carry a port; strip it.
         if o.host.contains("akaquill") || o.host.contains("akadns") {
-            origin.rsplit_once(':').map(|x| x.0.to_string()).unwrap_or_else(|| origin.to_string())
+            match split_host_port(origin) {
+                Some((h, _)) if origin.starts_with('[') => format!("[{h}]"),
+                Some((h, _)) => h,
+                None => origin.to_string(),
+            }
         } else {
             origin.to_string()
         }
@@ -1330,7 +1371,7 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
         // /.well-known/masque/udp/{host}/{port}/ (slash-separated — a
         // {host:port} segment answers 400).
         let target = o.connect_target.as_deref().unwrap_or(origin);
-        let path = match target.rsplit_once(':') {
+        let path = match split_host_port(target) {
             Some((h, p)) => format!("/.well-known/masque/udp/{h}/{p}/"),
             None => format!("/.well-known/masque/udp/{target}/443/"),
         };
@@ -1439,6 +1480,8 @@ pub async fn dial_quic(o: &Options, origin: &str) -> Result<Tunnel> {
 /// egress-side pipe (probe-verified, §18/§19: the origin's TLS flight comes
 /// back over it). The exit token rides the ingress CONNECT as scheme2.
 pub async fn dial_chained(o: &Options, origin: &str) -> Result<Tunnel> {
+    let origin = bracket_v6(origin);
+    let origin = origin.as_str();
     let egress_host_port = o
         .connect_target
         .clone()
@@ -1502,4 +1545,37 @@ pub async fn dial_chained(o: &Options, origin: &str) -> Result<Tunnel> {
         ..Default::default()
     };
     h2_dial_over(tls, &mut inner, origin).await.context(Hop::Egress)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_authorities() {
+        assert_eq!(host_of("cp.cloudflare.com:443"), "cp.cloudflare.com");
+        assert_eq!(host_of("[2606:4700:4700::1001]:80"), "2606:4700:4700::1001");
+        assert_eq!(host_of("[::1]:443"), "::1");
+        assert_eq!(host_of("mask.icloud.com"), "mask.icloud.com");
+        assert_eq!(
+            split_host_port("[2606:4700:4700::1001]:80"),
+            Some(("2606:4700:4700::1001".into(), "80".into()))
+        );
+        assert_eq!(
+            split_host_port("cp.cloudflare.com:443"),
+            Some(("cp.cloudflare.com".into(), "443".into()))
+        );
+    }
+
+    #[test]
+    fn brackets_bare_v6_origins() {
+        assert_eq!(
+            bracket_v6("2606:4700:4700::1001:80"),
+            "[2606:4700:4700::1001]:80"
+        );
+        assert_eq!(bracket_v6("[::1]:443"), "[::1]:443");
+        assert_eq!(bracket_v6("cp.cloudflare.com:443"), "cp.cloudflare.com:443");
+        assert_eq!(bracket_v6("::1"), "[::1]");
+        assert_eq!(bracket_v6("2606:4700:4700::1001"), "[2606:4700:4700::1001]");
+    }
 }
