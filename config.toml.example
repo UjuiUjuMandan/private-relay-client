@@ -34,7 +34,7 @@ h3 = false
 # ingress_account = "Apple"      # optional two-hop ingress override
 
 [policy]
-mode  = "direct"   # unmanaged | off | direct | proxy | pin
+mode  = "unmanaged"   # unmanaged | off | direct | proxy | pin
 dylib = "tools/policy/policy.dylib"
 
 # Route for the goodconfig config download (optional).
