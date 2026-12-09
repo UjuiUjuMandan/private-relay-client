@@ -521,40 +521,76 @@ async fn tls_to_edge<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     Ok(tls)
 }
 
-pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
-    // IPv6-literal origins arrive bare from some callers — authority
-    // form (brackets) everywhere downstream.
-    let origin = bracket_v6(origin);
-    let origin = origin.as_str();
-    if o.quic {
-        return dial_quic(o, origin).await;
-    }
-    let tcp = TcpStream::connect(&o.host)
-        .await
-        .with_context(|| format!("dial {}", o.host))?;
-    tcp.set_nodelay(true).ok();
-    let mut tls = tls_to_edge(tcp, o).await?;
+// ---- pooled h2 edge connections --------------------------------------
+//
+// The h2 sibling of the H3Edge pool: one long-lived TLS + h2
+// connection per edge host, every request one CONNECT stream on it
+// (matching the h3 pool and the native client's model). Per-request
+// cost drops from TCP+TLS+preface to a single HEADERS frame. The
+// reader task demuxes DATA by stream id into per-stream channels and
+// answers control frames; one writer task PER STREAM shares the TLS
+// write half (each holds the mutex for at most one 16 KiB frame) and
+// respects the shared connection window plus its own stream window.
+// The reader JoinHandle doubles as the pool health check.
 
-    // client preface + SETTINGS (enable connect protocol, 1 MiB windows)
-    let mut settings = Vec::with_capacity(36);
-    add_setting(&mut settings, 0x8, 1); // ENABLE_CONNECT_PROTOCOL
-    add_setting(&mut settings, 0x3, 100); // MAX_CONCURRENT_STREAMS
-    add_setting(&mut settings, 0x4, 0x100000); // INITIAL_WINDOW_SIZE
-    add_setting(&mut settings, 0x5, 0x4000); // MAX_FRAME_SIZE
-    let mut out = CLIENT_PREFACE.to_vec();
-    out.extend_from_slice(&frame_bytes(TYPE_SETTINGS, 0, 0, &settings));
-    // connection-level WINDOW_UPDATE (+1 MiB - 65535)
-    out.extend_from_slice(&frame_bytes(
-        TYPE_WINDOW_UPDATE,
-        0,
-        0,
-        &(0x100000u32 - 65535).to_be_bytes(),
-    ));
-    let mut head = out.clone();
-    // HEADERS on stream 1
+type WriteHalfTls = tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>;
+
+struct StreamSink {
+    /// CONNECT response status waiter (taken by the reader on HEADERS)
+    status: Option<oneshot::Sender<anyhow::Result<u16>>>,
+    /// data plane to the Tunnel (None = server half-closed this stream)
+    data: Option<mpsc::Sender<Vec<u8>>>,
+    /// received bytes since the last per-stream WINDOW_UPDATE
+    consumed: i64,
+}
+
+struct SendState {
+    conn: i64,
+    closed: bool,
+    /// per-stream send windows (absent = closed/unknown)
+    streams: HashMap<u32, i64>,
+    /// the peer's current SETTINGS_INITIAL_WINDOW_SIZE for new streams
+    init_win: i64,
+}
+
+struct H2Shared {
+    send: std::sync::Mutex<SendState>,
+    send_wake: tokio::sync::Notify,
+    streams: std::sync::Mutex<HashMap<u32, StreamSink>>,
+    writer: Arc<tokio::sync::Mutex<WriteHalfTls>>,
+    active: std::sync::atomic::AtomicUsize,
+    /// peer's MAX_CONCURRENT_STREAMS (-1 = not advertised yet)
+    peer_max_streams: std::sync::atomic::AtomicI64,
+    slot_wake: tokio::sync::Notify,
+}
+
+struct H2Edge {
+    shared: Arc<H2Shared>,
+    reader: tokio::task::JoinHandle<()>,
+    ping: tokio::task::JoinHandle<()>,
+    next_sid: std::sync::atomic::AtomicU32,
+}
+
+type H2Cell = Arc<tokio::sync::Mutex<Option<Arc<H2Edge>>>>;
+static H2_POOL: std::sync::OnceLock<tokio::sync::Mutex<HashMap<String, H2Cell>>> =
+    std::sync::OnceLock::new();
+
+async fn h2_cell(host: &str) -> H2Cell {
+    let mut pool = H2_POOL
+        .get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .await;
+    pool.entry(host.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+        .clone()
+}
+
+/// CONNECT header fields for one stream (token, geohash, listener
+/// association) — the exact set the per-request path sends.
+fn h2_connect_fields(o: &Options, authority: &str) -> Vec<Header> {
     let mut fields = vec![
         h(":method", "CONNECT"),
-        h(":authority", origin),
+        h(":authority", authority),
         h("priority", "i"),
         h(
             "proxy-authorization",
@@ -570,313 +606,540 @@ pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
     if let Some(l) = &o.listener_id {
         fields.push(h("listener-association", l));
     }
-    // RFC 7541 literal-never-indexed (0x8), huffman on the value (0x2) and
-    // name (0x1) — HPACK-compliant, matches the Go client's hpack output.
+    fields
+}
+
+/// RFC 7541 literal-never-indexed (0x8), huffman on the value (0x2)
+/// and name (0x1) — HPACK-compliant, matches the Go client's hpack
+/// output.
+fn h2_hdr_block(fields: &[Header]) -> Result<Vec<u8>> {
     let mut enc = httlib_hpack::Encoder::default();
-    let mut hdr_block = Vec::new();
-    for (name, value) in &fields {
+    let mut block = Vec::new();
+    for (name, value) in fields {
         enc.encode(
             (
                 name.clone(),
                 value.clone(),
                 httlib_hpack::Encoder::BEST_FORMAT,
             ),
-            &mut hdr_block,
+            &mut block,
         )
         .map_err(|e| anyhow!("hpack encode: {e:?}"))?;
     }
-    out.extend_from_slice(&frame_bytes(TYPE_HEADERS, 0x4, 1, &hdr_block)); // END_HEADERS
-                                                                           // send the connection preface/settings and the HEADERS as separate TLS
-                                                                           // records (the Go client writes them as separate Write calls; Akamai's
-                                                                           // edge mis-parses a single coalesced record)
-                                                                           // four separate TLS records mirroring Go's per-Write record boundaries:
-                                                                           // [preface 24][settings 33][winupd 13][headers]
-    let mut rest = head.clone();
+    Ok(block)
+}
+
+/// Establish one edge connection: TCP + TLS + the client preface
+/// flight, then the shared demux reader and the PING keepalive.
+async fn h2_dial_edge(o: &Options) -> Result<Arc<H2Edge>> {
+    let tcp = TcpStream::connect(&o.host)
+        .await
+        .with_context(|| format!("dial {}", o.host))?;
+    tcp.set_nodelay(true).ok();
+    let mut tls = tls_to_edge(tcp, o).await?;
+
+    // client preface + SETTINGS (enable connect protocol, 1 MiB windows)
+    let mut settings = Vec::with_capacity(36);
+    add_setting(&mut settings, 0x8, 1); // ENABLE_CONNECT_PROTOCOL
+    add_setting(&mut settings, 0x3, 100); // MAX_CONCURRENT_STREAMS
+    add_setting(&mut settings, 0x4, 0x100000); // INITIAL_WINDOW_SIZE
+    add_setting(&mut settings, 0x5, 0x4000); // MAX_FRAME_SIZE
+    let mut out = CLIENT_PREFACE.to_vec();
+    out.extend_from_slice(&frame_bytes(TYPE_SETTINGS, 0, 0, &settings));
+    out.extend_from_slice(&frame_bytes(
+        TYPE_WINDOW_UPDATE,
+        0,
+        0,
+        &(0x100000u32 - 65535).to_be_bytes(),
+    ));
+    // separate TLS records mirroring Go's per-Write record boundaries
+    // ([preface 24][settings 33][winupd 13]): Akamai's edge mis-parses a
+    // single coalesced record
+    let mut rest = out.clone();
     let rec_preface: Vec<u8> = rest.drain(..24).collect();
     let rec_settings: Vec<u8> = rest.drain(..33).collect();
     let rec_winupd: Vec<u8> = rest.drain(..13).collect();
-    let rec_chain = frame_bytes(TYPE_HEADERS, 0x4, 1, &hdr_block);
-    for r in [&rec_preface, &rec_settings, &rec_winupd, &rec_chain] {
+    for r in [&rec_preface, &rec_settings, &rec_winupd] {
         tls.write_all(r).await?;
         tls.flush().await?;
     }
-    log::debug!(
-        "h2 preface+headers sent ({} + {} bytes)",
-        head.len(),
-        hdr_block.len()
-    );
 
-    // read the response HEADERS
-    let status;
-    loop {
-        let f =
-            match tokio::time::timeout(std::time::Duration::from_secs(10), read_frame(&mut tls))
-                .await
-            {
-                Ok(r) => r?,
-                Err(_) => bail!("timeout reading h2 response from {}", o.host),
-            };
-        log::debug!(
-            "h2 frame type={} flags={:x} stream={} len={}",
-            f.typ,
-            f.flags,
-            f.stream,
-            f.payload.len()
-        );
-        match f.typ {
-            TYPE_HEADERS => {
-                log::debug!(
-                    "got HEADERS frame stream={} flags={:x} len={}",
-                    f.stream,
-                    f.flags,
-                    f.payload.len()
-                );
-                if f.stream != 1 {
-                    continue;
-                }
-                status = decode_h2_status(f.payload)?;
-                break;
-            }
-            TYPE_SETTINGS => {
-                // ack if END_SETTINGS not set
-                if f.flags & 0x1 == 0 {
-                    let _ = tls
-                        .write_all(&frame_bytes(TYPE_SETTINGS, 0x1, 0, &[]))
-                        .await;
-                }
-            }
-            TYPE_PING => {
-                let _ = tls
-                    .write_all(&frame_bytes(TYPE_PING, 0x1, 0, &f.payload))
-                    .await;
-            }
-            TYPE_GOAWAY => bail!("relay {} sent HTTP/2 GOAWAY before CONNECT completed", o.host),
-            _ => {}
-        }
-    }
-    if !(200..300).contains(&status) {
-        return Err(ConnectRejection { status }.into());
-    }
-
-    // data plane channels
-    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
-    let (out_tx, mut out_rx) = mpsc::channel::<ToWriter>(64);
-
-    // data plane: split the TLS stream; shared send-window state
-    let (mut tls_r, tls_w) = tokio::io::split(tls);
-    let tls_w = Arc::new(tokio::sync::Mutex::new(tls_w));
-    let shared = Arc::new(Flow {
-        send: std::sync::Mutex::new(SendWin {
+    let (tls_r, tls_w) = tokio::io::split(tls);
+    let writer: Arc<tokio::sync::Mutex<WriteHalfTls>> =
+        Arc::new(tokio::sync::Mutex::new(tls_w));
+    let shared = Arc::new(H2Shared {
+        send: std::sync::Mutex::new(SendState {
             conn: 65535,
-            stream: 65535,
             closed: false,
+            streams: HashMap::new(),
+            init_win: 65535,
         }),
         send_wake: tokio::sync::Notify::new(),
+        streams: std::sync::Mutex::new(HashMap::new()),
+        writer: writer.clone(),
+        active: std::sync::atomic::AtomicUsize::new(0),
+        peer_max_streams: std::sync::atomic::AtomicI64::new(-1),
+        slot_wake: tokio::sync::Notify::new(),
     });
 
-    // reader task: parse frames, feed data, send control frames (ack/ping/
-    // window updates) through the shared write half
-    {
-        let w = tls_w.clone();
-        let shared = shared.clone();
-        let in_tx = in_tx.clone();
-        tokio::spawn(async move {
-            let mut recv_conn: i64 = 65535;
-            let mut recv_stream: i64 = 65535;
-            loop {
-                let f = match read_frame(&mut tls_r).await {
-                    Ok(f) => f,
-                    Err(_) => break,
-                };
-                log::debug!(
-                    "reader: frame type={} flags={:x} sid={} len={}",
-                    f.typ,
-                    f.flags,
-                    f.stream,
-                    f.payload.len()
-                );
-                match f.typ {
-                    TYPE_DATA => {
-                        if std::env::var("TUNNEL_DUMP").is_ok() {
-                            log::debug!(
-                                "tunnel RX {}B: {}",
-                                f.payload.len(),
-                                hex::encode(&f.payload[..f.payload.len().min(64)])
-                            );
-                        }
-                        let inc = f.payload.len() as i64;
-                        recv_conn -= inc;
-                        recv_stream -= inc;
-                        if recv_conn < 0x8000 {
-                            let inc = 0x100000u32 - 65535;
-                            let mut w = w.lock().await;
-                            let _ = w
-                                .write_all(&frame_bytes(
-                                    TYPE_WINDOW_UPDATE,
-                                    0,
-                                    0,
-                                    &inc.to_be_bytes(),
-                                ))
-                                .await;
-                            let _ = w.flush().await;
-                            recv_conn += inc as i64;
-                        }
-                        if recv_stream < 0x8000 {
-                            let inc = 0x100000u32 - 65535;
-                            let mut w = w.lock().await;
-                            let _ = w
-                                .write_all(&frame_bytes(
-                                    TYPE_WINDOW_UPDATE,
-                                    0,
-                                    1,
-                                    &inc.to_be_bytes(),
-                                ))
-                                .await;
-                            let _ = w.flush().await;
-                            recv_stream += inc as i64;
-                        }
-                        if in_tx.send(f.payload).await.is_err() {
-                            break;
-                        }
+    // demux reader: DATA to per-stream channels, control frames answered,
+    // per-stream + connection receive-window top-ups
+    let rshared = shared.clone();
+    let reader = tokio::spawn(async move {
+        let mut tls_r = tls_r;
+        let mut recv_conn: i64 = 65535;
+        loop {
+            let f = match read_frame(&mut tls_r).await {
+                Ok(f) => f,
+                Err(_) => break,
+            };
+            log::debug!(
+                "reader: frame type={} flags={:x} sid={} len={}",
+                f.typ,
+                f.flags,
+                f.stream,
+                f.payload.len()
+            );
+            match f.typ {
+                TYPE_DATA => {
+                    if std::env::var("TUNNEL_DUMP").is_ok() {
+                        log::debug!(
+                            "tunnel RX {}B: {}",
+                            f.payload.len(),
+                            hex::encode(&f.payload[..f.payload.len().min(64)])
+                        );
                     }
-                    TYPE_HEADERS => {
-                        if f.flags & 0x1 != 0 {
-                            break; // END_STREAM: tunnel half-closed
-                        }
-                    }
-                    TYPE_SETTINGS => {
-                        if f.flags & 0x1 == 0 {
-                            let mut w = w.lock().await;
-                            let _ = w.write_all(&frame_bytes(TYPE_SETTINGS, 0x1, 0, &[])).await;
-                            let _ = w.flush().await;
-                            // INITIAL_WINDOW_SIZE (0x4) adjusts our send window
-                            let mut b = &f.payload[..];
-                            while b.len() >= 6 {
-                                let id = ((b[0] as u16) << 8) | b[1] as u16;
-                                let val = u32::from_be_bytes([b[2], b[3], b[4], b[5]]);
-                                if id == 0x4 {
-                                    let mut s = shared.send.lock().unwrap();
-                                    s.stream += val as i64 - 65535;
-                                    shared.send_wake.notify_waiters();
-                                }
-                                b = &b[6..];
-                            }
-                        }
-                    }
-                    TYPE_PING => {
-                        let mut w = w.lock().await;
+                    let inc = f.payload.len() as i64;
+                    recv_conn -= inc;
+                    if recv_conn < 0x8000 {
+                        let bump = 0x100000u32 - 65535;
+                        let mut w = rshared.writer.lock().await;
                         let _ = w
-                            .write_all(&frame_bytes(TYPE_PING, 0x1, 0, &f.payload))
+                            .write_all(&frame_bytes(
+                                TYPE_WINDOW_UPDATE,
+                                0,
+                                0,
+                                &bump.to_be_bytes(),
+                            ))
+                            .await;
+                        let _ = w.flush().await;
+                        drop(w);
+                        recv_conn += bump as i64;
+                    }
+                    // per-stream receive accounting (guard dropped before
+                    // any await), then route the payload
+                    let mut data_tx = None;
+                    let mut bump = 0u32;
+                    let mut rst = false;
+                    {
+                        let mut streams = rshared.streams.lock().unwrap();
+                        match streams.get_mut(&f.stream) {
+                            Some(sink) => {
+                                sink.consumed += inc;
+                                if sink.consumed >= 0x80000 {
+                                    bump = sink.consumed as u32;
+                                    sink.consumed = 0;
+                                }
+                                data_tx = sink.data.clone();
+                            }
+                            None => rst = true, // unknown stream: cancel it back
+                        }
+                    }
+                    if bump > 0 {
+                        let mut w = rshared.writer.lock().await;
+                        let _ = w
+                            .write_all(&frame_bytes(
+                                TYPE_WINDOW_UPDATE,
+                                0,
+                                f.stream,
+                                &bump.to_be_bytes(),
+                            ))
                             .await;
                         let _ = w.flush().await;
                     }
-                    TYPE_WINDOW_UPDATE => {
-                        if f.payload.len() >= 4 {
-                            let inc = u32::from_be_bytes([
-                                f.payload[0],
-                                f.payload[1],
-                                f.payload[2],
-                                f.payload[3],
-                            ]) as i64;
-                            let mut s = shared.send.lock().unwrap();
-                            if f.stream == 0 {
-                                s.conn += inc;
-                            } else {
-                                s.stream += inc;
-                            }
-                            shared.send_wake.notify_waiters();
-                        }
+                    if rst {
+                        let mut w = rshared.writer.lock().await;
+                        let _ = w
+                            .write_all(&frame_bytes(
+                                TYPE_RST_STREAM,
+                                0,
+                                f.stream,
+                                &8u32.to_be_bytes(),
+                            ))
+                            .await;
+                        let _ = w.flush().await;
+                        continue;
                     }
-                    TYPE_GOAWAY | TYPE_RST_STREAM => break,
-                    _ => {}
+                    match data_tx {
+                        Some(tx) => {
+                            if tx.send(f.payload).await.is_err() {
+                                // tunnel gone; cancel the stream
+                                rshared.streams.lock().unwrap().remove(&f.stream);
+                                let mut w = rshared.writer.lock().await;
+                                let _ = w
+                                    .write_all(&frame_bytes(
+                                        TYPE_RST_STREAM,
+                                        0,
+                                        f.stream,
+                                        &8u32.to_be_bytes(),
+                                    ))
+                                    .await;
+                                let _ = w.flush().await;
+                            }
+                        }
+                        None => {} // server half-closed: discard
+                    }
                 }
-            }
-            {
-                let mut s = shared.send.lock().unwrap();
-                s.closed = true;
-            }
-            shared.send_wake.notify_waiters();
-            drop(in_tx);
-        });
-    }
-    drop(in_tx);
-
-    // writer task: pump outgoing bytes as DATA frames, respecting flow control
-    tokio::spawn(async move {
-        let w = tls_w; // Arc<Mutex<WriteHalf>>
-        let mut open = true;
-        while let Some(msg) = out_rx.recv().await {
-            match msg {
-                ToWriter::Data(data, end) => {
-                    if std::env::var("TUNNEL_DUMP").is_ok() {
-                        log::debug!(
-                            "tunnel TX {}B: {}",
-                            data.len(),
-                            hex::encode(&data[..data.len().min(64)])
-                        );
-                    }
-                    let mut off = 0usize;
-                    while off < data.len() {
-                        let cap = {
-                            let s = shared.send.lock().unwrap();
-                            if s.closed {
-                                break;
+                TYPE_HEADERS => {
+                    let mut streams = rshared.streams.lock().unwrap();
+                    if let Some(sink) = streams.get_mut(&f.stream) {
+                        if let Some(st) = sink.status.take() {
+                            let status = decode_h2_status(f.payload);
+                            match status {
+                                Ok(s) => {
+                                    let _ = st.send(Ok(s));
+                                }
+                                Err(e) => {
+                                    let _ = st.send(Err(e));
+                                }
                             }
-                            (s.conn.min(s.stream).max(0) as usize).min(0x4000)
-                        };
-                        if cap == 0 {
-                            let _ = shared.send_wake.notified().await;
-                            continue;
                         }
-                        let n = (data.len() - off).min(cap);
-                        let chunk = &data[off..off + n];
-                        let mut w = w.lock().await;
-                        if w.write_all(&frame_bytes(TYPE_DATA, 0, 1, chunk))
+                        if f.flags & 0x1 != 0 {
+                            // END_STREAM on the response: server closed
+                            // its half — the tunnel data plane is done
+                            sink.data = None;
+                        }
+                    }
+                }
+                TYPE_SETTINGS => {
+                    if f.flags & 0x1 == 0 {
+                        let mut w = rshared.writer.lock().await;
+                        let _ = w.write_all(&frame_bytes(TYPE_SETTINGS, 0x1, 0, &[])).await;
+                        let _ = w.flush().await;
+                        drop(w);
+                        // parse the peer's settings that matter to us
+                        let b = f.payload.clone();
+                        let mut b = &b[..];
+                        while b.len() >= 6 {
+                            let id = ((b[0] as u16) << 8) | b[1] as u16;
+                            let val = u32::from_be_bytes([b[2], b[3], b[4], b[5]]);
+                            match id {
+                                0x3 => {
+                                    rshared.peer_max_streams.store(
+                                        val as i64,
+                                        std::sync::atomic::Ordering::Release,
+                                    );
+                                }
+                                0x4 => {
+                                    // adjusts the window of EVERY open stream
+                                    let mut s = rshared.send.lock().unwrap();
+                                    let delta = val as i64 - s.init_win;
+                                    s.init_win = val as i64;
+                                    for w in s.streams.values_mut() {
+                                        *w += delta;
+                                    }
+                                    drop(s);
+                                    rshared.send_wake.notify_waiters();
+                                }
+                                _ => {}
+                            }
+                            b = &b[6..];
+                        }
+                    }
+                }
+                TYPE_PING => {
+                    let mut w = rshared.writer.lock().await;
+                    let _ = w
+                        .write_all(&frame_bytes(TYPE_PING, 0x1, 0, &f.payload))
+                        .await;
+                    let _ = w.flush().await;
+                }
+                TYPE_WINDOW_UPDATE => {
+                    if f.payload.len() >= 4 {
+                        let inc = u32::from_be_bytes([
+                            f.payload[0],
+                            f.payload[1],
+                            f.payload[2],
+                            f.payload[3],
+                        ]) as i64;
+                        let mut s = rshared.send.lock().unwrap();
+                        if f.stream == 0 {
+                            s.conn += inc;
+                        } else if let Some(w) = s.streams.get_mut(&f.stream) {
+                            *w += inc;
+                        }
+                        drop(s);
+                        rshared.send_wake.notify_waiters();
+                    }
+                }
+                TYPE_RST_STREAM => {
+                    // peer cancelled one stream: EOF it, free the slot
+                    let mut streams = rshared.streams.lock().unwrap();
+                    streams.remove(&f.stream);
+                    drop(streams);
+                    let mut s = rshared.send.lock().unwrap();
+                    s.streams.remove(&f.stream);
+                    drop(s);
+                    rshared.active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    rshared.slot_wake.notify_waiters();
+                }
+                TYPE_GOAWAY => break, // connection draining: treat as dead
+                _ => {}
+            }
+        }
+        // connection gone: kill the send side, EOF every stream
+        {
+            let mut s = rshared.send.lock().unwrap();
+            s.closed = true;
+        }
+        rshared.send_wake.notify_waiters();
+        rshared.streams.lock().unwrap().clear();
+    });
+
+    // keepalive: PING every 25 s so the edge does not idle-timeout the
+    // pooled connection between bursts
+    let pshared = shared.clone();
+    let pwriter = writer.clone();
+    let ping = tokio::spawn(async move {
+        let mut iv = tokio::time::interval(std::time::Duration::from_secs(25));
+        iv.tick().await; // the first tick is immediate
+        loop {
+            iv.tick().await;
+            if pshared.send.lock().unwrap().closed {
+                break;
+            }
+            let mut w = pwriter.lock().await;
+            if w.write_all(&frame_bytes(TYPE_PING, 0, 0, &[0u8; 8])).await.is_err() {
+                break;
+            }
+            if w.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    Ok(Arc::new(H2Edge {
+        shared,
+        reader,
+        ping,
+        next_sid: std::sync::atomic::AtomicU32::new(1),
+    }))
+}
+
+/// Get the shared edge connection, dialing fresh when absent or dead.
+/// The per-edge lock is held across dialing: a burst of concurrent
+/// first requests waits for and then shares the one connection.
+async fn h2_edge(o: &Options) -> Result<Arc<H2Edge>> {
+    let cell = h2_cell(&o.host).await;
+    let mut slot = cell.lock().await;
+    if let Some(e) = slot.as_ref() {
+        if !e.reader.is_finished() {
+            return Ok(e.clone());
+        }
+        log::debug!("h2 pool: {} connection gone; re-dialing", o.host);
+    }
+    let edge = h2_dial_edge(o).await?;
+    *slot = Some(edge.clone());
+    Ok(edge)
+}
+
+/// Release one stream's registration (sink + send window + slot).
+async fn h2_free_stream(shared: &Arc<H2Shared>, sid: u32) {
+    shared.streams.lock().unwrap().remove(&sid);
+    shared.send.lock().unwrap().streams.remove(&sid);
+    shared.active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    shared.slot_wake.notify_waiters();
+}
+
+/// Per-stream writer task: pumps ToWriter messages as DATA frames on
+/// `sid`, respecting the shared connection window and this stream's
+/// window. Holds the TLS write mutex for at most one 16 KiB frame.
+async fn h2_stream_writer(mut out_rx: mpsc::Receiver<ToWriter>, sid: u32, shared: Arc<H2Shared>) {
+    let mut open = true;
+    while let Some(msg) = out_rx.recv().await {
+        match msg {
+            ToWriter::Data(data, end) => {
+                if std::env::var("TUNNEL_DUMP").is_ok() {
+                    log::debug!(
+                        "tunnel TX {}B: {}",
+                        data.len(),
+                        hex::encode(&data[..data.len().min(64)])
+                    );
+                }
+                let mut off = 0usize;
+                while off < data.len() {
+                    let cap = {
+                        let s = shared.send.lock().unwrap();
+                        if s.closed {
+                            break;
+                        }
+                        let w = s.streams.get(&sid).copied().unwrap_or(0);
+                        (s.conn.min(w).max(0) as usize).min(0x4000)
+                    };
+                    if cap == 0 {
+                        let _ = shared.send_wake.notified().await;
+                        continue;
+                    }
+                    let n = (data.len() - off).min(cap);
+                    let chunk = &data[off..off + n];
+                    {
+                        let mut w = shared.writer.lock().await;
+                        if w
+                            .write_all(&frame_bytes(TYPE_DATA, 0, sid, chunk))
                             .await
                             .is_err()
                         {
+                            h2_free_stream(&shared, sid).await;
                             return;
                         }
                         if w.flush().await.is_err() {
+                            h2_free_stream(&shared, sid).await;
                             return;
                         }
-                        drop(w);
-                        {
-                            let mut s = shared.send.lock().unwrap();
-                            s.conn -= n as i64;
-                            s.stream -= n as i64;
+                    }
+                    {
+                        let mut s = shared.send.lock().unwrap();
+                        s.conn -= n as i64;
+                        if let Some(w) = s.streams.get_mut(&sid) {
+                            *w -= n as i64;
                         }
-                        off += n;
                     }
-                    if end {
-                        let mut w = w.lock().await;
-                        let _ = w.write_all(&frame_bytes(TYPE_DATA, 0x1, 1, &[])).await;
-                        let _ = w.flush().await;
-                        drop(w);
-                        open = false;
-                    }
+                    off += n;
                 }
-                ToWriter::Close => {
-                    if open {
-                        let mut w = w.lock().await;
-                        let _ = w.write_all(&frame_bytes(TYPE_DATA, 0x1, 1, &[])).await;
-                        let _ = w.flush().await;
-                        drop(w);
-                    }
-                    break;
+                if end {
+                    let mut w = shared.writer.lock().await;
+                    let _ = w.write_all(&frame_bytes(TYPE_DATA, 0x1, sid, &[])).await;
+                    let _ = w.flush().await;
+                    open = false;
                 }
             }
+            ToWriter::Close => break,
         }
-        let _ = w.lock().await.shutdown().await;
+    }
+    // channel end or Close: half-close our side, then deregister
+    if open {
+        let mut w = shared.writer.lock().await;
+        let _ = w.write_all(&frame_bytes(TYPE_DATA, 0x1, sid, &[])).await;
+        let _ = w.flush().await;
+    }
+    h2_free_stream(&shared, sid).await;
+}
+
+/// Open one CONNECT stream on the pooled edge connection and return
+/// the data-plane Tunnel for it.
+async fn h2_connect_pooled(o: &Options, authority: &str) -> Result<Tunnel> {
+    let edge = h2_edge(o).await?;
+    let shared = &edge.shared;
+
+    // respect the peer's MAX_CONCURRENT_STREAMS: wait for a free slot
+    loop {
+        let active = shared.active.load(std::sync::atomic::Ordering::Acquire) as i64;
+        let max = shared
+            .peer_max_streams
+            .load(std::sync::atomic::Ordering::Acquire);
+        if max < 0 || active < max {
+            break;
+        }
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            shared.slot_wake.notified(),
+        )
+        .await
+        {
+            Ok(()) => continue,
+            Err(_) => bail!(
+                "h2 {}: no stream slot free within 15 s (active {active})",
+                o.host
+            ),
+        }
+    }
+
+    let sid = edge
+        .next_sid
+        .fetch_add(2, std::sync::atomic::Ordering::AcqRel);
+    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (out_tx, out_rx) = mpsc::channel::<ToWriter>(64);
+    let (st_tx, st_rx) = oneshot::channel::<anyhow::Result<u16>>();
+    shared.active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    {
+        let mut streams = shared.streams.lock().unwrap();
+        streams.insert(
+            sid,
+            StreamSink {
+                status: Some(st_tx),
+                data: Some(in_tx.clone()),
+                consumed: 0,
+            },
+        );
+        let init = shared.send.lock().unwrap().init_win;
+        drop(streams);
+        shared.send.lock().unwrap().streams.insert(sid, init);
+    }
+
+    // send the CONNECT HEADERS (one frame, one TLS record)
+    let block = h2_hdr_block(&h2_connect_fields(o, authority))?;
+    {
+        let mut w = shared.writer.lock().await;
+        w.write_all(&frame_bytes(TYPE_HEADERS, 0x4, sid, &block))
+            .await?;
+        w.flush().await?;
+    }
+
+    // response status
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(10), st_rx).await {
+        Ok(Ok(Ok(s))) => s,
+        Ok(Ok(Err(e))) => {
+            h2_free_stream(shared, sid).await;
+            return Err(e.context("h2 response decode"));
+        }
+        Ok(Err(_)) => {
+            // the reader dropped the waiter or the sink: conn gone or
+            // the stream was cancelled before the response
+            h2_free_stream(shared, sid).await;
+            bail!("h2 {}: no CONNECT response (connection gone?)", o.host);
+        }
+        Err(_) => {
+            h2_free_stream(shared, sid).await;
+            bail!("timeout reading h2 response from {}", o.host);
+        }
+    };
+    log::debug!("h2 CONNECT status {status} stream {sid} on {}", o.host);
+    if !(200..300).contains(&status) {
+        h2_free_stream(shared, sid).await;
+        // tell the edge to drop its stream state
+        let _ = shared
+            .writer
+            .lock()
+            .await
+            .write_all(&frame_bytes(TYPE_RST_STREAM, 0, sid, &8u32.to_be_bytes()))
+            .await;
+        return Err(ConnectRejection { status }.into());
+    }
+
+    // per-stream writer task; the Tunnel hands it ToWriter messages
+    let wshared = shared.clone();
+    tokio::spawn(async move {
+        h2_stream_writer(out_rx, sid, wshared).await;
     });
 
-    let tunnel = Tunnel {
+    Ok(Tunnel {
         recv: in_rx,
         to_writer: Some(out_tx),
         done: Arc::new(tokio::sync::Notify::new()),
         pending: Vec::new(),
-    };
-    Ok(tunnel)
+    })
+}
+
+pub async fn dial(o: &Options, origin: &str) -> Result<Tunnel> {
+    // IPv6-literal origins arrive bare from some callers — authority
+    // form (brackets) everywhere downstream.
+    let origin = bracket_v6(origin);
+    let origin = origin.as_str();
+    if o.quic {
+        return dial_quic(o, origin).await;
+    }
+    // one CONNECT stream on the pooled TLS+h2 edge connection
+    h2_connect_pooled(o, origin).await
 }
 
 struct SendWin {
@@ -1581,21 +1844,10 @@ pub async fn dial_chained(o: &Options, origin: &str) -> Result<Tunnel> {
         if o.quic {
             return dial_quic(o, origin).await;
         }
-        // h2 ingress hop: TLS to the ingress edge (RPK), then a CONNECT to
-        // the *egress* edge carrying the ingress (Apple PAT) token.
-        let tcp = TcpStream::connect(&o.host)
-            .await
-            .with_context(|| format!("dial {}", o.host))?;
-        tcp.set_nodelay(true).ok();
-        let tls = tls_to_edge(tcp, o).await?;
-        let mut hop = Options {
-            host: o.host.clone(),
-            server_name: o.server_name.clone(),
-            scheme: o.scheme.clone(),
-            token_b64: o.token_b64.clone(),
-            ..Default::default()
-        };
-        h2_dial_over(tls, &mut hop, &egress_host_port).await
+        // h2 ingress hop: one CONNECT stream to the *egress* edge on the
+        // POOLED ingress (TLS+h2) connection, carrying the ingress
+        // (Apple PAT) token.
+        h2_connect_pooled(o, &egress_host_port).await
     }.await.context(Hop::Ingress)?;
 
     // TLS to the egress edge across the ingress pipe — keyed on the
